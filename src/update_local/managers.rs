@@ -295,28 +295,33 @@ pub(crate) fn normalize_pypi(name: &str) -> String {
     out
 }
 
-fn probe_uv(name: &str) -> Option<Install> {
-    let (ok, stdout) = capture("uv", &["tool", "list", "--show-paths"])?;
-    if !ok {
-        return None;
-    }
-    let wanted = normalize_pypi(name);
-    let entry = parse_uv_tool_list(&stdout)
-        .into_iter()
-        .find(|e| normalize_pypi(&e.name) == wanted)?;
-    Some(Install {
-        manager: Manager::Uv,
-        package: entry.name,
-        version: entry.version,
-        source: Source::Registry,
-        bins: entry.bins.iter().map(|(n, _)| n.clone()).collect(),
-        bin_paths: entry
-            .bins
-            .iter()
-            .filter_map(|(_, p)| canonical(p))
-            .collect(),
-        root: entry.root.as_deref().and_then(canonical),
-    })
+/// The uv tool installs of `names`, in the order named, from one
+/// `uv tool list`. Names match as PEP 503 normalizes them.
+fn probe_uv_all(names: &[String]) -> Vec<Install> {
+    let Some((true, stdout)) = capture("uv", &["tool", "list", "--show-paths"]) else {
+        return Vec::new();
+    };
+    let entries = parse_uv_tool_list(&stdout);
+    names
+        .iter()
+        .filter_map(|name| {
+            let wanted = normalize_pypi(name);
+            entries.iter().find(|e| normalize_pypi(&e.name) == wanted)
+        })
+        .map(|entry| Install {
+            manager: Manager::Uv,
+            package: entry.name.clone(),
+            version: entry.version.clone(),
+            source: Source::Registry,
+            bins: entry.bins.iter().map(|(n, _)| n.clone()).collect(),
+            bin_paths: entry
+                .bins
+                .iter()
+                .filter_map(|(_, p)| canonical(p))
+                .collect(),
+            root: entry.root.as_deref().and_then(canonical),
+        })
+        .collect()
 }
 
 // --- npm ---
@@ -476,23 +481,28 @@ fn read_bin_names(dir: &Path) -> Vec<String> {
 pub fn probe(manager: Manager, package: &Package) -> Option<Install> {
     match (manager, package) {
         (Manager::Cargo, Package::Named(name)) => probe_cargo(name),
-        (Manager::Uv, Package::Named(name)) => probe_uv(name),
+        (Manager::Uv, Package::Named(name)) => {
+            probe_uv_all(std::slice::from_ref(name)).into_iter().next()
+        }
         (Manager::Npm, Package::Named(name)) => probe_npm(name),
         (Manager::Brew, Package::Candidates(formulas)) => probe_brew(formulas),
         // First match, as with Homebrew's formulas: a candidate list is ordered
         // by preference, so the last one is nobody's idea of the answer.
         (Manager::Cargo, Package::Candidates(names)) => probe_cargo_all(names).into_iter().next(),
+        (Manager::Uv, Package::Candidates(names)) => probe_uv_all(names).into_iter().next(),
         _ => None,
     }
 }
 
 /// Every install one manager holds of this project's packages.
 ///
-/// Only cargo can hold more than one: a workspace publishes several binaries
-/// from a single repository, and each is its own install to keep current.
+/// Cargo and uv can hold more than one: a workspace publishes several binaries
+/// from a single repository, and a release can publish several Python
+/// distributions, each its own install to keep current.
 pub fn probe_all(manager: Manager, package: &Package) -> Vec<Install> {
     match (manager, package) {
         (Manager::Cargo, Package::Candidates(names)) => probe_cargo_all(names),
+        (Manager::Uv, Package::Candidates(names)) => probe_uv_all(names),
         _ => probe(manager, package).into_iter().collect(),
     }
 }
@@ -512,8 +522,10 @@ pub fn reprobe(install: &Install) -> Option<Install> {
     probe(install.manager, &package)
 }
 
-/// What a manager should be asked about: one exact name, or the ordered
-/// formula candidates Homebrew is probed with.
+/// What a manager should be asked about: one exact name, or a list of names.
+/// For Homebrew the list is ordered formula candidates, of which the first
+/// installed one is the install; for cargo and uv every listed package is its
+/// own install.
 pub enum Package {
     Named(String),
     Candidates(Vec<String>),

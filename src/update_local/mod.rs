@@ -84,14 +84,19 @@ pub(crate) struct Identity {
     pub owned: Vec<PathBuf>,
 }
 
-/// Resolve what the selected project is called by each selected manager, and
-/// which directories its path installs come from. Nothing is probed or asked.
+/// Resolve what the selected project is called by each selected manager at
+/// release `version`, and which directories its path installs come from.
+/// Nothing is probed or asked.
 ///
 /// A root that registers independent projects claims none of their packages:
 /// they are installed on their own releases. A named project that no selected
 /// manager could hold is an error, because reporting a clean pass for it says
 /// its installs were checked when nothing was.
-pub(crate) fn identity(ctx: &ReleaseContext, selected: &[Manager]) -> Result<Identity> {
+pub(crate) fn identity(
+    ctx: &ReleaseContext,
+    selected: &[Manager],
+    version: &str,
+) -> Result<Identity> {
     let root = ctx.root.as_path();
     // Detecting the tap reads the whole project, so it is left undone unless
     // brew is one of the managers this run is about.
@@ -124,7 +129,11 @@ pub(crate) fn identity(ctx: &ReleaseContext, selected: &[Manager]) -> Result<Ide
             Manager::Cargo | Manager::Brew => true,
         })
         .collect();
-    let packages = packages(root, homebrew.as_ref(), &registry_selected, &cargo)?;
+    let pypi = match registry_selected.contains(&Manager::Uv) {
+        true => pypi_packages(ctx, version)?,
+        false => Vec::new(),
+    };
+    let packages = packages(root, homebrew.as_ref(), &registry_selected, &cargo, &pypi)?;
     if let Some(name) = &ctx.name
         && packages.is_empty()
     {
@@ -162,7 +171,7 @@ pub(crate) fn run_in(
         cargo,
         packages,
         owned,
-    } = identity(ctx, &selected)?;
+    } = identity(ctx, &selected, &version)?;
     let considered = considered(&packages);
     let mut installs: Vec<Install> = Vec::new();
     for (manager, package) in &packages {
@@ -262,6 +271,7 @@ fn packages(
     homebrew: Option<&(String, Vec<String>)>,
     selected: &[Manager],
     cargo: &[targets::CargoLocalPackage],
+    pypi: &[String],
 ) -> Result<Vec<(Manager, Package)>> {
     let mut packages = Vec::new();
     for manager in selected {
@@ -276,7 +286,13 @@ fn packages(
                     packages.iter().map(|p| p.name.clone()).collect(),
                 )),
             },
-            Manager::Uv => targets::pypi_project_name(root)?.map(Package::Named),
+            // Every distribution the release publishes, as verify checks them:
+            // a repo whose root is not Python can still ship its tool from a
+            // packaged subdirectory.
+            Manager::Uv => match pypi {
+                [] => None,
+                names => Some(Package::Candidates(names.to_vec())),
+            },
             Manager::Npm => targets::npm_package_name(root)?.map(Package::Named),
             Manager::Brew => homebrew.map(|(_, formulas)| Package::Candidates(formulas.clone())),
         };
@@ -285,6 +301,40 @@ fn packages(
         }
     }
     Ok(packages)
+}
+
+/// The PyPI distributions this project's release `version` publishes, which
+/// are the names uv is asked about.
+///
+/// The root's own distribution is always asked about. Those packaged below it
+/// are added only where verify detects and checks them: no declared target
+/// list, no named project, no tag-only project type and `pypi` not skipped.
+/// They are then verify's selection: published to PyPI by the release
+/// workflow, built at this `version`, and not part of a registered project's
+/// own releases. A name is asked about once however its manifests spell it.
+fn pypi_packages(ctx: &ReleaseContext, version: &str) -> Result<Vec<String>> {
+    let root_only = ctx.verify_targets.is_some()
+        || ctx.name.is_some()
+        || ctx.config.verify.skip.iter().any(|s| s == "pypi")
+        || crate::verify::publishes_only_git_tag(ctx);
+    let names = match root_only {
+        true => targets::pypi_project_name(&ctx.root)?.into_iter().collect(),
+        false => targets::pypi_distributions(
+            &ctx.root,
+            Some(version),
+            &crate::verify::independent_below(ctx),
+        )?,
+    };
+    let mut seen = Vec::new();
+    Ok(names
+        .into_iter()
+        .filter(|name| {
+            let normalized = managers::normalize_pypi(name);
+            let first = !seen.contains(&normalized);
+            seen.push(normalized);
+            first
+        })
+        .collect())
 }
 
 /// The tap and formula candidates for this project, or None when it publishes
@@ -780,11 +830,15 @@ fn select_managers(only: Option<&str>, skip: Option<&str>) -> Result<Vec<Manager
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::verify::fixture::{context, monorepo, write};
+    use crate::verify::fixture::{context, git, monorepo, write};
     use pathscan::Copy;
 
-    fn asked(ctx: &ReleaseContext, selected: &[Manager]) -> Vec<(Manager, Vec<String>)> {
-        considered(&identity(ctx, selected).unwrap().packages)
+    fn asked(
+        ctx: &ReleaseContext,
+        selected: &[Manager],
+        version: &str,
+    ) -> Vec<(Manager, Vec<String>)> {
+        considered(&identity(ctx, selected, version).unwrap().packages)
     }
 
     #[test]
@@ -793,12 +847,19 @@ mod tests {
         // registry the root would rebuild and report the cli crate as its own.
         let repo = monorepo();
         let root = context(repo.path(), None);
-        let identity = identity(&root, &[Manager::Cargo, Manager::Uv]).unwrap();
+        let identity = identity(&root, &[Manager::Cargo, Manager::Uv], "1.0.0").unwrap();
+        // sdk/python packages mono-sdk at the root's version and the release
+        // workflow publishes to PyPI, so 1.0.0 ships it beside mono. mono-py
+        // sits in the same scan range at the same version; only its
+        // registration keeps it out.
         assert_eq!(
             considered(&identity.packages),
             vec![
                 (Manager::Cargo, vec!["mono-core".to_string()]),
-                (Manager::Uv, vec!["mono".to_string()]),
+                (
+                    Manager::Uv,
+                    vec!["mono".to_string(), "mono-sdk".to_string()]
+                ),
             ]
         );
         let cli_dir = root.root.join("packages/cli");
@@ -818,7 +879,7 @@ mod tests {
     fn a_named_project_is_installed_under_its_own_identity() {
         let repo = monorepo();
         let cli = context(repo.path(), Some("cli"));
-        let identity = identity(&cli, &Manager::ALL).unwrap();
+        let identity = identity(&cli, &Manager::ALL, "0.3.0").unwrap();
         assert_eq!(
             considered(&identity.packages),
             vec![(Manager::Cargo, vec!["mono-cli".to_string()])],
@@ -839,7 +900,7 @@ mod tests {
 
         let py = context(repo.path(), Some("py"));
         assert_eq!(
-            asked(&py, &Manager::ALL),
+            asked(&py, &Manager::ALL, "1.0.0"),
             vec![(Manager::Uv, vec!["mono-py".to_string()])]
         );
     }
@@ -848,7 +909,7 @@ mod tests {
     fn a_named_project_with_nothing_for_the_selected_managers_is_an_error() {
         let repo = monorepo();
         let py = context(repo.path(), Some("py"));
-        let err = identity(&py, &[Manager::Cargo, Manager::Npm])
+        let err = identity(&py, &[Manager::Cargo, Manager::Npm], "1.0.0")
             .err()
             .expect("a run that checks nothing must not pass")
             .to_string();
@@ -862,7 +923,7 @@ mod tests {
             "{\"name\": \"mono-cli\", \"version\": \"0.3.0\"}",
         );
         let cli = context(repo.path(), Some("cli"));
-        assert!(identity(&cli, &[Manager::Npm]).is_err());
+        assert!(identity(&cli, &[Manager::Npm], "0.3.0").is_err());
         write(
             &repo.path().join("packages/cli"),
             "vership.toml",
@@ -870,14 +931,138 @@ mod tests {
         );
         let cli = context(repo.path(), Some("cli"));
         assert_eq!(
-            asked(&cli, &[Manager::Npm]),
+            asked(&cli, &[Manager::Npm], "0.3.0"),
             vec![(Manager::Npm, vec!["mono-cli".to_string()])]
         );
 
         // The root keeps its historical no-op when it publishes nothing a
         // selected manager holds.
         let root = context(repo.path(), None);
-        assert!(asked(&root, &[Manager::Npm]).is_empty());
+        assert!(asked(&root, &[Manager::Npm], "1.0.0").is_empty());
+    }
+
+    #[test]
+    fn a_pypi_package_built_below_a_non_python_root_is_asked_about() {
+        // The ShinyHub shape: a Go root with no pyproject.toml, its wheel
+        // built from packaging/python with a dynamic version, and a companion
+        // package pinned to its own, independent version.
+        let repo = tempfile::tempdir().unwrap();
+        let dir = repo.path();
+        write(dir, "go.mod", "module example.com/hub\n");
+        write(
+            dir,
+            ".github/workflows/release.yml",
+            "jobs:\n  pypi:\n    steps:\n      - run: uv publish\n",
+        );
+        write(
+            &dir.join("packaging/python"),
+            "pyproject.toml",
+            "[project]\nname = \"hub\"\ndynamic = [\"version\"]\n",
+        );
+        write(
+            &dir.join("packaging/python-extra"),
+            "pyproject.toml",
+            "[project]\nname = \"hub-extra\"\nversion = \"0.2.0\"\n",
+        );
+        git(dir, &["init", "-q"]);
+        git(dir, &["add", "."]);
+        let root = context(dir, None);
+
+        assert_eq!(
+            asked(&root, &[Manager::Uv], "2.4.1"),
+            vec![(Manager::Uv, vec!["hub".to_string()])],
+            "the dynamic wheel ships with 2.4.1; hub-extra stays at 0.2.0"
+        );
+        // A release that does carry the companion's pinned version asks about
+        // both, which proves the pinned one is excluded by version, not missed.
+        assert_eq!(
+            asked(&root, &[Manager::Uv], "0.2.0"),
+            vec![(
+                Manager::Uv,
+                vec!["hub".to_string(), "hub-extra".to_string()]
+            )]
+        );
+
+        // Without a PyPI publish step nothing below the root is a release
+        // artifact, so a stray packaging dir is not asked about.
+        write(
+            dir,
+            ".github/workflows/release.yml",
+            "jobs:\n  build:\n    steps:\n      - run: go build\n",
+        );
+        assert!(asked(&root, &[Manager::Uv], "2.4.1").is_empty());
+    }
+
+    /// A packaged wheel that a release workflow publishes, below a root with a
+    /// distribution of its own, the uv side of the ShinyHub layout.
+    fn packaged_below_python_root(root_name: &str, packaged_name: &str) -> tempfile::TempDir {
+        let repo = tempfile::tempdir().unwrap();
+        let dir = repo.path();
+        write(
+            dir,
+            "pyproject.toml",
+            &format!("[project]\nname = \"{root_name}\"\nversion = \"2.4.1\"\n"),
+        );
+        write(
+            dir,
+            ".github/workflows/release.yml",
+            "jobs:\n  pypi:\n    steps:\n      - run: uv publish\n",
+        );
+        write(
+            &dir.join("packaging/python"),
+            "pyproject.toml",
+            &format!("[project]\nname = \"{packaged_name}\"\ndynamic = [\"version\"]\n"),
+        );
+        repo
+    }
+
+    #[test]
+    fn packaged_pypi_packages_are_asked_about_only_where_verify_checks_them() {
+        let both = vec![(
+            Manager::Uv,
+            vec!["hub".to_string(), "hub-wheel".to_string()],
+        )];
+        let root_only = vec![(Manager::Uv, vec!["hub".to_string()])];
+
+        let repo = packaged_below_python_root("hub", "hub-wheel");
+        let dir = repo.path();
+        git(dir, &["init", "-q"]);
+        git(dir, &["add", "."]);
+        assert_eq!(asked(&context(dir, None), &[Manager::Uv], "2.4.1"), both);
+
+        // verify skips PyPI, so the packaged wheel is not a target it checks.
+        write(dir, "vership.toml", "[verify]\nskip = [\"pypi\"]\n");
+        assert_eq!(
+            asked(&context(dir, None), &[Manager::Uv], "2.4.1"),
+            root_only
+        );
+        std::fs::remove_file(dir.join("vership.toml")).unwrap();
+        assert_eq!(asked(&context(dir, None), &[Manager::Uv], "2.4.1"), both);
+
+        // An Ansible collection publishes only its tag, whatever Python
+        // tooling it carries.
+        write(
+            dir,
+            "galaxy.yml",
+            "namespace: acme\nname: hub\nversion: 2.4.1\n",
+        );
+        git(dir, &["add", "."]);
+        assert_eq!(
+            asked(&context(dir, None), &[Manager::Uv], "2.4.1"),
+            root_only
+        );
+    }
+
+    #[test]
+    fn one_pypi_name_spelled_two_ways_is_asked_about_once() {
+        let repo = packaged_below_python_root("Hub_Tool", "hub-tool");
+        let dir = repo.path();
+        git(dir, &["init", "-q"]);
+        git(dir, &["add", "."]);
+        assert_eq!(
+            asked(&context(dir, None), &[Manager::Uv], "2.4.1"),
+            vec![(Manager::Uv, vec!["Hub_Tool".to_string()])]
+        );
     }
 
     fn install_at(dir: PathBuf) -> Install {

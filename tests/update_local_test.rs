@@ -563,6 +563,103 @@ fn a_manifest_no_selected_manager_needs_is_never_read() {
 }
 
 #[test]
+fn every_python_distribution_a_release_publishes_is_kept_current() {
+    // A Go root shipping two wheels from packaging/, the way a non-Python
+    // project publishes its CLI and a companion library to PyPI. uv holds
+    // both, so both are installs of this release.
+    let root = TempDir::new().unwrap();
+    let dir = root.path();
+    fs::write(dir.join("go.mod"), "module example.com/hub\n").unwrap();
+    let workflows = dir.join(".github/workflows");
+    fs::create_dir_all(&workflows).unwrap();
+    fs::write(
+        workflows.join("release.yml"),
+        "jobs:\n  pypi:\n    steps:\n      - run: uv publish\n",
+    )
+    .unwrap();
+    for (sub, name) in [
+        ("python", "vership-e2e-wheel"),
+        ("python-lib", "vership_e2e_lib"),
+    ] {
+        let package = dir.join("packaging").join(sub);
+        fs::create_dir_all(&package).unwrap();
+        fs::write(
+            package.join("pyproject.toml"),
+            format!("[project]\nname = \"{name}\"\ndynamic = [\"version\"]\n"),
+        )
+        .unwrap();
+    }
+    for args in [&["init", "-q"][..], &["add", "."]] {
+        let output = std::process::Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_INDEX_FILE")
+            .env_remove("GIT_WORK_TREE")
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "git {args:?}");
+    }
+
+    // A `uv` that answers `uv tool list --show-paths` as uv does, holding
+    // both distributions (one under its normalized name) and an unrelated tool.
+    let bin = TempDir::new().unwrap();
+    let uv = bin.path().join("uv");
+    fs::write(
+        &uv,
+        "#!/bin/sh\ncat <<'EOF'\nvership-e2e-wheel v2.4.1 (/nonexistent/tools/vership-e2e-wheel)\n\
+         - vership-e2e-wheel (/nonexistent/bin/vership-e2e-wheel)\n\
+         vership-e2e-lib v2.4.1 (/nonexistent/tools/vership-e2e-lib)\n\
+         other v9.9.9 (/nonexistent/tools/other)\n- other (/nonexistent/bin/other)\nEOF\n",
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&uv, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let home = cargo_home(&[]);
+
+    let output = AssertCommand::cargo_bin("vership")
+        .unwrap()
+        .current_dir(dir)
+        .env("CARGO_HOME", home.path())
+        .env("PATH", path_with(&[bin.path()]))
+        .args(["update-local", "2.4.1", "--managers", "uv", "-o", "json"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let doc = json(&output);
+    assert_eq!(
+        doc["considered"],
+        serde_json::json!([{"manager": "uv", "packages": ["vership-e2e-wheel", "vership_e2e_lib"]}])
+    );
+    let installs: Vec<(&str, &str)> = doc["installs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| {
+            (
+                i["package"].as_str().unwrap(),
+                i["action"].as_str().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        installs,
+        vec![
+            ("vership-e2e-wheel", "already-current"),
+            ("vership-e2e-lib", "already-current")
+        ]
+    );
+}
+
+#[test]
 fn a_cargo_manifest_is_not_read_by_a_run_that_excludes_cargo() {
     // The mirror of the test above, and the one a workspace makes easy to
     // break: Cargo.toml is now read for the member directories and binary

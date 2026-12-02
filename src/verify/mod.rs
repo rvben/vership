@@ -84,20 +84,23 @@ pub(crate) fn project_targets(
             "named projects must explicitly declare nonempty verify.targets".to_string(),
         ));
     }
-    // Best-effort: a project type whose only published artifact is the git tag
-    // (e.g. an Ansible collection) verifies tag-only. Detection failures fall
-    // back to the default (full target detection).
-    let tag_only = crate::project::detect(&ctx.root, ctx.config.project.project_type.as_deref())
-        .map(|p| p.publishes_only_git_tag())
-        .unwrap_or(false);
     targets::detect_targets_excluding(
         &ctx.root,
         config,
         remote,
-        tag_only,
+        publishes_only_git_tag(ctx),
         version,
         &independent_below(ctx),
     )
+}
+
+/// Whether the selected project's only published artifact is its git tag (e.g.
+/// an Ansible collection), so nothing else is detected for it. Best-effort: a
+/// project type that cannot be detected reads as publishing more than the tag.
+pub(crate) fn publishes_only_git_tag(ctx: &ReleaseContext) -> bool {
+    crate::project::detect(&ctx.root, ctx.config.project.project_type.as_deref())
+        .map(|p| p.publishes_only_git_tag())
+        .unwrap_or(false)
 }
 
 /// The roots of registered independent projects below the selected root. Their

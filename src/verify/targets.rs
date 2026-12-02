@@ -367,6 +367,39 @@ fn read_distribution(path: &Path) -> Result<Option<Distribution>> {
     Ok(Some(Distribution { name, version }))
 }
 
+/// The PyPI distributions release `version` publishes, root first.
+///
+/// The root manifest is this project's own distribution and stands on its
+/// own. Anything packaged below the root is only part of the release when the
+/// release actually publishes to PyPI, and only when its version comes from
+/// this release rather than a line of its own: a companion SDK pinned to 0.2.0
+/// is published by the same workflow but is not part of 1.2.3, and checking it
+/// there reports a missing package for a correct release. With no `version`,
+/// only distributions whose version comes from the build belong.
+///
+/// Only Python manifests and the release workflows are read, so a broken
+/// manifest of another ecosystem cannot fail a caller that asks about PyPI
+/// alone.
+pub(crate) fn pypi_distributions(
+    root: &Path,
+    version: Option<&str>,
+    excluded: &[PathBuf],
+) -> Result<Vec<String>> {
+    let mut pypi: Vec<String> = pypi_project_name(root)?.into_iter().collect();
+    if publishes_to_pypi(&workflows_content(root)) {
+        for dist in packaged_distributions(root, PACKAGING_SCAN_DEPTH, excluded)? {
+            let belongs = match &dist.version {
+                DistVersion::FromBuild => true,
+                DistVersion::Pinned(pinned) => version == Some(pinned.as_str()),
+            };
+            if belongs && !pypi.contains(&dist.name) {
+                pypi.push(dist.name);
+            }
+        }
+    }
+    Ok(pypi)
+}
+
 /// Read the distribution name from pyproject.toml.
 pub(crate) fn pypi_project_name(root: &Path) -> Result<Option<String>> {
     Ok(read_distribution(&root.join("pyproject.toml"))?.map(|d| d.name))
@@ -581,25 +614,7 @@ pub(crate) fn detect_targets_excluding(
 
     let workflows = workflows_content(root);
 
-    // The root manifest is this project's own distribution and stands on its
-    // own. Anything packaged below the root is only a release target when the
-    // release actually publishes to PyPI, and only when its version comes from
-    // this release rather than a line of its own: a companion SDK pinned to
-    // 0.2.0 is published by the same workflow but is not part of 1.2.3, and
-    // checking it there reports a missing package for a correct release.
-    let mut pypi: Vec<String> = pypi_project_name(root)?.into_iter().collect();
-    if publishes_to_pypi(&workflows) {
-        for dist in packaged_distributions(root, PACKAGING_SCAN_DEPTH, excluded)? {
-            let belongs = match &dist.version {
-                DistVersion::FromBuild => true,
-                DistVersion::Pinned(pinned) => version == Some(pinned.as_str()),
-            };
-            if belongs && !pypi.contains(&dist.name) {
-                pypi.push(dist.name);
-            }
-        }
-    }
-    for name in pypi {
+    for name in pypi_distributions(root, version, excluded)? {
         targets.push(Target::Pypi { name });
     }
 

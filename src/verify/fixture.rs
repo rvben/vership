@@ -30,7 +30,7 @@ const GIT_LOCAL_ENV: [&str; 16] = [
     "GIT_COMMON_DIR",
 ];
 
-fn git(dir: &Path, args: &[&str]) {
+pub(crate) fn git(dir: &Path, args: &[&str]) {
     let mut command = Command::new("git");
     for var in GIT_LOCAL_ENV {
         command.env_remove(var);
