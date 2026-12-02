@@ -99,7 +99,7 @@ pub(crate) fn monorepo() -> TempDir {
     write(
         root,
         "sdk/python/pyproject.toml",
-        "[project]\nname = \"mono-sdk\"\nversion = \"1.0.0\"\n",
+        "[project]\nname = \"mono-sdk\"\nversion = \"1.0.0\"\n[build-system]\nrequires = [\"hatchling\"]\nbuild-backend = \"hatchling.build\"\n",
     );
     write(
         root,
@@ -128,7 +128,7 @@ pub(crate) fn monorepo() -> TempDir {
     write(
         root,
         "packages/py/pyproject.toml",
-        "[project]\nname = \"mono-py\"\nversion = \"1.0.0\"\n",
+        "[project]\nname = \"mono-py\"\nversion = \"1.0.0\"\n[build-system]\nrequires = [\"hatchling\"]\nbuild-backend = \"hatchling.build\"\n",
     );
     // Detection reads what git tracks, as a release does.
     git(root, &["add", "."]);

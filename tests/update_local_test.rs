@@ -557,7 +557,9 @@ fn a_manifest_no_selected_manager_needs_is_never_read() {
     assert_eq!(output.status.code(), Some(2));
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
-        stderr.contains("parse package.json"),
+        // Named by path, not the bare file name, so the reader can tell which
+        // project's manifest is broken.
+        stderr.contains("/package.json: key must be a string"),
         "the control must fail on the manifest itself: {stderr}"
     );
 }

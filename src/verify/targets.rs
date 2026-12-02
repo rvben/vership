@@ -30,6 +30,57 @@ impl Target {
     }
 }
 
+/// What one resolution of a project's targets is for.
+///
+/// `wanted` names the targets the caller will check. A manifest is read only
+/// when a target it decides is wanted, so a malformed `package.json` in a Rust
+/// project fails a run that checks npm, and nothing else: a run that skipped
+/// npm or narrowed to other targets never asked a question that file answers.
+pub(crate) struct Scope<'a> {
+    /// The release being resolved; see [`pypi_distributions`].
+    pub version: Option<&'a str>,
+    /// Roots of independently released projects, never scanned.
+    pub excluded: &'a [PathBuf],
+    pub wanted: &'a dyn Fn(&str) -> bool,
+}
+
+impl Scope<'_> {
+    /// Every target wanted: the scope of a run with no filter.
+    pub(crate) fn all<'a>(version: Option<&'a str>, excluded: &'a [PathBuf]) -> Scope<'a> {
+        Scope {
+            version,
+            excluded,
+            wanted: &|_| true,
+        }
+    }
+
+    /// Whether this run checks `target`: the caller wants it and
+    /// `verify.skip` does not remove it.
+    fn wants(&self, config: &VerifyConfig, target: &str) -> bool {
+        (self.wanted)(target) && !config.skip.iter().any(|s| s == target)
+    }
+}
+
+/// The target names a run wants: those `only` lists (all when None), minus
+/// `skip` and the configured `verify.skip`. Every name `only` and `skip`
+/// give is validated, so a misspelt filter is an error instead of a filter
+/// that matches nothing. `verify.skip` is validated where it is a contract,
+/// against a declared target list (see [`declared_targets`]).
+pub(crate) fn wanted_targets(
+    config: &VerifyConfig,
+    only: Option<&str>,
+    skip: Option<&str>,
+) -> Result<Vec<&'static str>> {
+    let only = only.map(parse_target_list).transpose()?;
+    let skip = skip.map(parse_target_list).transpose()?.unwrap_or_default();
+    Ok(TARGET_NAMES
+        .into_iter()
+        .filter(|name| only.as_ref().is_none_or(|o| o.iter().any(|n| n == name)))
+        .filter(|name| !skip.iter().any(|n| n == name))
+        .filter(|name| !config.skip.iter().any(|n| n == name))
+        .collect())
+}
+
 /// Candidate Homebrew formula names to probe, in priority order. A formula is
 /// conventionally named after the installed binary (the crate name for a Rust
 /// tool), which is not always the repository name — e.g. the `clispec-cli` repo
@@ -84,6 +135,8 @@ struct CargoBin {
 #[derive(Deserialize)]
 struct Pyproject {
     project: Option<PyprojectProject>,
+    #[serde(rename = "build-system")]
+    build_system: Option<toml::Value>,
 }
 
 #[derive(Deserialize)]
@@ -337,6 +390,11 @@ pub(crate) enum DistVersion {
 pub(crate) struct Distribution {
     pub name: String,
     pub version: DistVersion,
+    /// Whether the manifest is buildable as a package: it declares a
+    /// `[build-system]`, or a `setup.py` beside it is the setuptools legacy
+    /// build. `uv init` writes an application's manifest without either, and
+    /// such a manifest is a project's own tooling, never a published wheel.
+    pub buildable: bool,
 }
 
 /// Read the distribution a `pyproject.toml` declares. A file that names no
@@ -349,6 +407,13 @@ fn read_distribution(path: &Path) -> Result<Option<Distribution>> {
     let content = std::fs::read_to_string(path)?;
     let pyproject: Pyproject = toml::from_str(&content)
         .map_err(|e| Error::Config(format!("parse {}: {e}", path.display())))?;
+    let buildable = pyproject
+        .build_system
+        .as_ref()
+        .is_some_and(toml::Value::is_table)
+        || path
+            .parent()
+            .is_some_and(|dir| dir.join("setup.py").is_file());
     let Some(project) = pyproject.project else {
         return Ok(None);
     };
@@ -364,7 +429,11 @@ fn read_distribution(path: &Path) -> Result<Option<Distribution>> {
         Some(v) if !dynamic => DistVersion::Pinned(v),
         _ => DistVersion::FromBuild,
     };
-    Ok(Some(Distribution { name, version }))
+    Ok(Some(Distribution {
+        name,
+        version,
+        buildable,
+    }))
 }
 
 /// The PyPI distributions release `version` publishes, root first.
@@ -376,6 +445,10 @@ fn read_distribution(path: &Path) -> Result<Option<Distribution>> {
 /// is published by the same workflow but is not part of 1.2.3, and checking it
 /// there reports a missing package for a correct release. With no `version`,
 /// only distributions whose version comes from the build belong.
+///
+/// A pinned version equal to the release is a coincidence unless the manifest
+/// builds a package at all: the `0.1.0` that `uv init` gives a sample app
+/// matches a project's first release, and the sample is published by nothing.
 ///
 /// Only Python manifests and the release workflows are read, so a broken
 /// manifest of another ecosystem cannot fail a caller that asks about PyPI
@@ -390,7 +463,7 @@ pub(crate) fn pypi_distributions(
         for dist in packaged_distributions(root, PACKAGING_SCAN_DEPTH, excluded)? {
             let belongs = match &dist.version {
                 DistVersion::FromBuild => true,
-                DistVersion::Pinned(pinned) => version == Some(pinned.as_str()),
+                DistVersion::Pinned(pinned) => dist.buildable && version == Some(pinned.as_str()),
             };
             if belongs && !pypi.contains(&dist.name) {
                 pypi.push(dist.name);
@@ -507,7 +580,7 @@ pub(crate) fn npm_package_name(root: &Path) -> Result<Option<String>> {
     }
     let content = std::fs::read_to_string(&path)?;
     let package: PackageJson = serde_json::from_str(&content)
-        .map_err(|e| Error::Config(format!("parse package.json: {e}")))?;
+        .map_err(|e| Error::Config(format!("parse {}: {e}", path.display())))?;
     if package.private == Some(true) {
         return Ok(None);
     }
@@ -566,19 +639,24 @@ pub fn detect_targets(
     tag_only: bool,
     version: Option<&str>,
 ) -> Result<Vec<Target>> {
-    detect_targets_excluding(root, config, remote_url, tag_only, version, &[])
+    detect_targets_in(
+        root,
+        config,
+        remote_url,
+        tag_only,
+        &Scope::all(version, &[]),
+    )
 }
 
-/// [`detect_targets`] for a repository root that registers independently
-/// released projects: nothing inside `excluded` is scanned for packaged
-/// distributions.
-pub(crate) fn detect_targets_excluding(
+/// [`detect_targets`] within a [`Scope`]: nothing inside `scope.excluded` is
+/// scanned for packaged distributions, and only the manifests of wanted
+/// targets are read.
+pub(crate) fn detect_targets_in(
     root: &Path,
     config: &VerifyConfig,
     remote_url: Option<&str>,
     tag_only: bool,
-    version: Option<&str>,
-    excluded: &[PathBuf],
+    scope: &Scope,
 ) -> Result<Vec<Target>> {
     let github = remote_url.and_then(owner_repo);
     let mut targets = Vec::new();
@@ -601,10 +679,18 @@ pub(crate) fn detect_targets_excluding(
         targets.push(Target::Release);
     }
 
+    let workflows = workflows_content(root);
+    let homebrew = github.is_some() && (workflows.contains("homebrew-tap") || config.tap.is_some());
+
     // The crate name is captured even when the crate is unpublishable: it is the
     // Homebrew formula default, since the formula is named after the installed
-    // binary rather than the repo.
-    let cargo = cargo_identity(root)?;
+    // binary rather than the repo. Cargo.toml is read only when a wanted target
+    // takes its name from it.
+    let names_formula = homebrew && scope.wants(config, "homebrew") && config.formula.is_none();
+    let cargo = match scope.wants(config, "crates") || names_formula {
+        true => cargo_identity(root)?,
+        false => None,
+    };
     let crate_name = cargo.as_ref().map(|c| c.name.clone());
     if let Some(cargo) = cargo
         && cargo.publishable
@@ -612,18 +698,20 @@ pub(crate) fn detect_targets_excluding(
         targets.push(Target::Crates { name: cargo.name });
     }
 
-    let workflows = workflows_content(root);
-
-    for name in pypi_distributions(root, version, excluded)? {
-        targets.push(Target::Pypi { name });
+    if scope.wants(config, "pypi") {
+        for name in pypi_distributions(root, scope.version, scope.excluded)? {
+            targets.push(Target::Pypi { name });
+        }
     }
 
-    if let Some(name) = npm_package_name(root)? {
+    if scope.wants(config, "npm")
+        && let Some(name) = npm_package_name(root)?
+    {
         targets.push(Target::Npm { name });
     }
 
     if let Some((owner, repo)) = &github {
-        if workflows.contains("homebrew-tap") || config.tap.is_some() {
+        if homebrew {
             targets.push(Target::Homebrew {
                 tap: config
                     .tap
@@ -684,13 +772,16 @@ fn parse_target_list(list: &str) -> Result<Vec<String>> {
 /// named project in a monorepo is resolved, the repository supplies no
 /// identity either: its name is the monorepo's, not the project's, so the
 /// Homebrew tap and formula and the ghcr image must all be configured.
-/// `verify.skip` removes declared targets and must name known ones.
+/// `verify.skip` removes declared targets and must name known ones. A declared
+/// target that `wanted` rejects is validated by name but not resolved, so its
+/// manifest is never read.
 pub(crate) fn declared_targets(
     root: &Path,
     config: &VerifyConfig,
     remote_url: Option<&str>,
     declared: &[String],
     require_identity: bool,
+    wanted: &dyn Fn(&str) -> bool,
 ) -> Result<Vec<Target>> {
     if declared.is_empty() {
         return Err(Error::Config("verify.targets cannot be empty".to_string()));
@@ -710,7 +801,7 @@ pub(crate) fn declared_targets(
             )));
         }
         seen.push(name);
-        if config.skip.contains(name) {
+        if config.skip.contains(name) || !wanted(name) {
             continue;
         }
         let target = match name.as_str() {
@@ -796,21 +887,22 @@ pub fn filter_targets(
 /// [`filter_targets`] for a declared target list: `--targets` may only narrow
 /// it, so naming a target the project does not verify is an error rather than
 /// a request quietly dropped.
+///
+/// `available` is the declared list minus `verify.skip`: the contract a
+/// request is checked against and named in the error, whatever subset of it
+/// this run resolved.
 pub(crate) fn narrow_targets(
     targets: Vec<Target>,
+    available: &[&str],
     only: Option<&str>,
     skip: Option<&str>,
 ) -> Result<Vec<Target>> {
     if let Some(only) = only {
         for name in parse_target_list(only)? {
-            if !targets.iter().any(|t| t.name() == name) {
+            if !available.contains(&name.as_str()) {
                 return Err(Error::Config(format!(
                     "target '{name}' is not one of this project's verify targets ({})",
-                    targets
-                        .iter()
-                        .map(Target::name)
-                        .collect::<Vec<_>>()
-                        .join(", ")
+                    available.join(", ")
                 )));
             }
         }
@@ -821,6 +913,22 @@ pub(crate) fn narrow_targets(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_build_system_table_makes_a_manifest_buildable() {
+        let tmp = tempfile::tempdir().unwrap();
+        let read = |body: &str| {
+            let path = tmp.path().join("pyproject.toml");
+            std::fs::write(&path, body).unwrap();
+            read_distribution(&path).unwrap().unwrap().buildable
+        };
+        let project = "[project]\nname = \"x\"\nversion = \"0.1.0\"\n";
+        assert!(!read(project));
+        assert!(!read(&format!("build-system = false\n{project}")));
+        assert!(read(&format!(
+            "{project}[build-system]\nrequires = [\"hatchling\"]\n"
+        )));
+    }
 
     #[test]
     fn formula_candidates_prefers_crate_then_repo() {

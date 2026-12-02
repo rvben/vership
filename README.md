@@ -151,13 +151,13 @@ verify 0.5.6
   FAIL pypi       not found
 ```
 
-Targets are autodetected: `tag` and `release` from the GitHub remote, `crates` from Cargo.toml (unless `publish = false`), `pypi` from pyproject.toml, `npm` from a non-private package.json, `homebrew` and `ghcr` from publish steps in `.github/workflows/`. The `[verify]` section in vership.toml can skip targets or set the tap, formula, and image coordinates:
+Targets are autodetected: `tag` and `release` from the GitHub remote, `crates` from Cargo.toml (unless `publish = false`), `pypi` from pyproject.toml, `npm` from a non-private package.json, `homebrew` and `ghcr` from publish steps in `.github/workflows/`. When a workflow names a PyPI publish step (`pypa/gh-action-pypi-publish`, `twine upload` or `uv publish`), a pyproject.toml up to three levels below the root (such as `packaging/python`) adds its distribution too: always when its version comes from the build (`dynamic` or absent), and when it is pinned only if the pin equals the release version and the manifest builds a package (a `[build-system]` table or a `setup.py` beside it). A `uv init` sample app pinned at `0.1.0` builds nothing and is never claimed. A manifest is read only for the targets a run checks, so `--targets`, `--skip` and `verify.skip` keep a malformed file of another ecosystem from failing the run. The `[verify]` section in vership.toml can skip targets or set the tap, formula, and image coordinates:
 
 ```toml
 [verify]
 skip = ["npm"]
 tap = "owner/homebrew-tap"     # default: <owner>/homebrew-tap
-formula = "name"               # default: repo name
+formula = "name"               # default: crate name, else repo name
 image = "owner/name"           # default: owner/repo lowercased
 ```
 

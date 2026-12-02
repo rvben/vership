@@ -311,19 +311,43 @@ fn packages(
 /// list, no named project, no tag-only project type and `pypi` not skipped.
 /// They are then verify's selection: published to PyPI by the release
 /// workflow, built at this `version`, and not part of a registered project's
-/// own releases. A name is asked about once however its manifests spell it.
+/// own releases. A declared `pypi` target is resolved exactly as verify
+/// resolves it, so a declaration verify rejects (a root manifest naming no
+/// distribution) is the same error here rather than a run that asks uv about
+/// nothing. A name is asked about once however its manifests spell it.
 fn pypi_packages(ctx: &ReleaseContext, version: &str) -> Result<Vec<String>> {
+    let skipped = ctx.config.verify.skip.iter().any(|s| s == "pypi");
+    let declared = ctx
+        .verify_targets
+        .as_ref()
+        .is_some_and(|declared| declared.iter().any(|t| t == "pypi"));
     let root_only = ctx.verify_targets.is_some()
         || ctx.name.is_some()
-        || ctx.config.verify.skip.iter().any(|s| s == "pypi")
+        || skipped
         || crate::verify::publishes_only_git_tag(ctx);
-    let names = match root_only {
-        true => targets::pypi_project_name(&ctx.root)?.into_iter().collect(),
-        false => targets::pypi_distributions(
+    let names = if declared && !skipped {
+        targets::declared_targets(
+            &ctx.root,
+            &ctx.config.verify,
+            None,
+            &["pypi".to_string()],
+            ctx.name.is_some(),
+            &|name| name == "pypi",
+        )?
+        .into_iter()
+        .filter_map(|target| match target {
+            Target::Pypi { name } => Some(name),
+            _ => None,
+        })
+        .collect()
+    } else if root_only {
+        targets::pypi_project_name(&ctx.root)?.into_iter().collect()
+    } else {
+        targets::pypi_distributions(
             &ctx.root,
             Some(version),
             &crate::verify::independent_below(ctx),
-        )?,
+        )?
     };
     let mut seen = Vec::new();
     Ok(names
@@ -342,8 +366,9 @@ fn pypi_packages(ctx: &ReleaseContext, version: &str) -> Result<Vec<String>> {
 /// probes a formula name guessed from its crate name, which could collide with
 /// an unrelated formula someone has installed.
 ///
-/// A declared target list is consulted for Homebrew alone, so a target this run
-/// has no use for (a tag with no remote, say) cannot fail it.
+/// Targets are resolved for Homebrew alone, declared or detected, so a target
+/// this run has no use for (a tag with no remote, a malformed package.json)
+/// cannot fail it.
 fn homebrew_target(ctx: &ReleaseContext) -> Result<Option<(String, Vec<String>)>> {
     let remote = crate::git::remote_url(&ctx.repo).unwrap_or(None);
     let detected = match &ctx.verify_targets {
@@ -354,8 +379,11 @@ fn homebrew_target(ctx: &ReleaseContext) -> Result<Option<(String, Vec<String>)>
             remote.as_deref(),
             &["homebrew".to_string()],
             ctx.name.is_some(),
+            &|name| name == "homebrew",
         )?,
-        None => crate::verify::project_targets(ctx, remote.as_deref(), None)?,
+        None => crate::verify::project_targets(ctx, remote.as_deref(), None, &|name| {
+            name == "homebrew"
+        })?,
     };
     Ok(detected.into_iter().find_map(|target| match target {
         Target::Homebrew { tap, formulas } => Some((tap, formulas)),
@@ -942,6 +970,56 @@ mod tests {
     }
 
     #[test]
+    fn a_declared_pypi_target_verify_rejects_is_rejected_here_too() {
+        // The ShinyHub shape with a declared list. A declared target resolves
+        // from the root manifest alone, and this root names no distribution:
+        // verify refuses that, and asking uv about nothing instead would
+        // report a clean pass for a configuration that checks nothing.
+        let repo = tempfile::tempdir().unwrap();
+        let dir = repo.path();
+        write(dir, "go.mod", "module example.com/hub\n");
+        write(
+            &dir.join("packaging/python"),
+            "pyproject.toml",
+            "[project]\nname = \"hub\"\ndynamic = [\"version\"]\n",
+        );
+        write(
+            dir,
+            "vership.toml",
+            "[verify]\ntargets = [\"tag\", \"pypi\"]\n",
+        );
+        git(dir, &["init", "-q"]);
+        git(dir, &["add", "."]);
+        let err = pypi_packages(&context(dir, None), "2.4.1")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("'pypi' requires [project].name"), "{err}");
+
+        // Controls: without pypi declared there is nothing to ask and nothing
+        // wrong, and a root that does name its distribution resolves to it.
+        write(dir, "vership.toml", "[verify]\ntargets = [\"tag\"]\n");
+        assert!(
+            pypi_packages(&context(dir, None), "2.4.1")
+                .unwrap()
+                .is_empty()
+        );
+        write(
+            dir,
+            "vership.toml",
+            "[verify]\ntargets = [\"tag\", \"pypi\"]\n",
+        );
+        write(
+            dir,
+            "pyproject.toml",
+            "[project]\nname = \"hub-root\"\nversion = \"2.4.1\"\n",
+        );
+        assert_eq!(
+            pypi_packages(&context(dir, None), "2.4.1").unwrap(),
+            vec!["hub-root"]
+        );
+    }
+
+    #[test]
     fn a_pypi_package_built_below_a_non_python_root_is_asked_about() {
         // The ShinyHub shape: a Go root with no pyproject.toml, its wheel
         // built from packaging/python with a dynamic version, and a companion
@@ -962,7 +1040,7 @@ mod tests {
         write(
             &dir.join("packaging/python-extra"),
             "pyproject.toml",
-            "[project]\nname = \"hub-extra\"\nversion = \"0.2.0\"\n",
+            "[project]\nname = \"hub-extra\"\nversion = \"0.2.0\"\n[build-system]\nrequires = [\"hatchling\"]\nbuild-backend = \"hatchling.build\"\n",
         );
         git(dir, &["init", "-q"]);
         git(dir, &["add", "."]);

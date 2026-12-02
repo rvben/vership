@@ -45,11 +45,21 @@ pub(crate) fn plan(
     let parsed = resolve_version_in(ctx, version)?;
     let version = parsed.to_string();
     let remote = crate::git::remote_url(&ctx.repo)?;
-    let resolved = project_targets(ctx, remote.as_deref(), Some(&version))?;
+    let wanted = targets::wanted_targets(&ctx.config.verify, only, skip)?;
+    let resolved = project_targets(ctx, remote.as_deref(), Some(&version), &|name: &str| {
+        wanted.contains(&name)
+    })?;
     // A declared list is the project's whole contract, so a request outside it
     // is a mistake to report; detected targets keep their lenient filter.
-    let targets = match ctx.verify_targets {
-        Some(_) => targets::narrow_targets(resolved, only, skip)?,
+    let targets = match &ctx.verify_targets {
+        Some(declared) => {
+            let available: Vec<&str> = declared
+                .iter()
+                .map(String::as_str)
+                .filter(|name| !ctx.config.verify.skip.iter().any(|s| s == name))
+                .collect();
+            targets::narrow_targets(resolved, &available, only, skip)?
+        }
         None => targets::filter_targets(resolved, only, skip)?,
     };
     if targets.is_empty() {
@@ -70,27 +80,42 @@ pub(crate) fn plan(
 /// declare one, so nothing about it is inferred from the repository. Without
 /// one, targets are detected from the project root as they always were, minus
 /// anything inside a registered independent project.
+///
+/// Only targets `wanted` accepts are resolved, so only their manifests are
+/// read; see [`targets::Scope`].
 pub(crate) fn project_targets(
     ctx: &ReleaseContext,
     remote: Option<&str>,
     version: Option<&str>,
+    wanted: &dyn Fn(&str) -> bool,
 ) -> Result<Vec<targets::Target>> {
     let config = &ctx.config.verify;
     if let Some(declared) = &ctx.verify_targets {
-        return targets::declared_targets(&ctx.root, config, remote, declared, ctx.name.is_some());
+        return targets::declared_targets(
+            &ctx.root,
+            config,
+            remote,
+            declared,
+            ctx.name.is_some(),
+            wanted,
+        );
     }
     if ctx.name.is_some() {
         return Err(Error::Config(
             "named projects must explicitly declare nonempty verify.targets".to_string(),
         ));
     }
-    targets::detect_targets_excluding(
+    let excluded = independent_below(ctx);
+    targets::detect_targets_in(
         &ctx.root,
         config,
         remote,
         publishes_only_git_tag(ctx),
-        version,
-        &independent_below(ctx),
+        &targets::Scope {
+            version,
+            excluded: &excluded,
+            wanted,
+        },
     )
 }
 
@@ -320,7 +345,7 @@ mod tests {
             .collect()
     }
 
-    fn error(result: Result<Plan>) -> String {
+    fn error<T: std::fmt::Debug>(result: Result<T>) -> String {
         result.unwrap_err().to_string()
     }
 
@@ -398,6 +423,185 @@ mod tests {
             let err = error(plan(&ctx, Some(rejected), None, None));
             assert!(err.contains(rejected), "{rejected}: {err}");
         }
+    }
+
+    #[test]
+    fn a_manifest_only_an_unwanted_target_reads_cannot_fail_the_run() {
+        // A Rust tool with a stray, malformed package.json. Only the npm
+        // target reads it, so a run that narrows to other targets or skips
+        // npm never asks a question that file answers.
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        super::fixture::git(root, &["init", "-q"]);
+        super::fixture::git(
+            root,
+            &[
+                "remote",
+                "add",
+                "origin",
+                "https://github.com/acme/tool.git",
+            ],
+        );
+        write(
+            root,
+            "Cargo.toml",
+            "[package]\nname = \"tool\"\nversion = \"1.0.0\"\n",
+        );
+        write(root, "src/main.rs", "fn main() {}\n");
+        write(root, "package.json", "{ broken\n");
+
+        let ctx = context(root, None);
+        for (only, skip) in [(Some("tag,crates"), None), (None, Some("npm"))] {
+            let plan = plan(&ctx, Some("1.0.0"), only, skip)
+                .unwrap_or_else(|e| panic!("--targets {only:?} --skip {skip:?}: {e}"));
+            assert!(!plan.targets.iter().any(|t| t.name() == "npm"));
+        }
+        write(root, "vership.toml", "[verify]\nskip = [\"npm\"]\n");
+        plan(&context(root, None), Some("1.0.0"), None, None).expect("verify.skip");
+
+        // A declared list narrowed away from npm does not read it either, and
+        // an undeclared request still names the whole declared contract.
+        write(
+            root,
+            "vership.toml",
+            "[verify]\ntargets = [\"tag\", \"npm\"]\n",
+        );
+        let declared = context(root, None);
+        let plan_tag = plan(&declared, Some("1.0.0"), Some("tag"), None).unwrap();
+        assert_eq!(plan_tag.targets, vec![Target::Tag]);
+        let err = error(plan(&declared, Some("1.0.0"), Some("crates"), None));
+        assert!(err.contains("(tag, npm)"), "{err}");
+
+        // The control: a run that wants npm reads the file, fails on it, and
+        // names it by path.
+        std::fs::remove_file(root.join("vership.toml")).unwrap();
+        let err = error(plan(&context(root, None), Some("1.0.0"), None, None));
+        assert!(err.contains("/package.json: key must be a string"), "{err}");
+    }
+
+    #[test]
+    fn a_configured_skip_keeps_detection_away_from_the_skipped_manifest() {
+        // The library entry point honours verify.skip before reading, as the
+        // CLI does: a skipped npm target never parses package.json.
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        write(root, "package.json", "{ broken\n");
+        write(root, "vership.toml", "[verify]\nskip = [\"npm\"]\n");
+        let skipping = context(root, None);
+        targets::detect_targets(root, &skipping.config.verify, None, false, None)
+            .expect("verify.skip");
+        // The control: without the skip the same call reads and fails.
+        std::fs::remove_file(root.join("vership.toml")).unwrap();
+        let err = error(targets::detect_targets(
+            root,
+            &context(root, None).config.verify,
+            None,
+            false,
+            None,
+        ));
+        assert!(err.contains("/package.json: key must be a string"), "{err}");
+    }
+
+    #[test]
+    fn a_skipped_crate_is_not_read_when_no_formula_takes_its_name() {
+        // Cargo.toml names the crates target and the default Homebrew
+        // formula. With crates skipped and no tap in sight, nothing asks.
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let origin = Some("https://github.com/acme/tool.git");
+        write(root, "Cargo.toml", "[package\n");
+        write(root, "vership.toml", "[verify]\nskip = [\"crates\"]\n");
+        let found = targets::detect_targets(
+            root,
+            &context(root, None).config.verify,
+            origin,
+            false,
+            None,
+        )
+        .expect("no target needs Cargo.toml");
+        assert_eq!(found, vec![Target::Tag, Target::Release]);
+        // The control: a tap makes Homebrew a target whose formula defaults
+        // to the crate name, so the manifest is read and its error surfaces.
+        write(
+            root,
+            "vership.toml",
+            "[verify]\nskip = [\"crates\"]\ntap = \"acme/homebrew-tap\"\n",
+        );
+        let err = error(targets::detect_targets(
+            root,
+            &context(root, None).config.verify,
+            origin,
+            false,
+            None,
+        ));
+        assert!(err.contains("Cargo.toml"), "{err}");
+    }
+
+    #[test]
+    fn an_explicit_formula_needs_no_cargo_manifest() {
+        // verify.formula names the formula, so a Homebrew-only run has no
+        // question for Cargo.toml and a malformed one cannot fail it.
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        super::fixture::git(root, &["init", "-q"]);
+        super::fixture::git(
+            root,
+            &[
+                "remote",
+                "add",
+                "origin",
+                "https://github.com/acme/tool.git",
+            ],
+        );
+        write(root, "Cargo.toml", "[package\n");
+        write(
+            root,
+            "vership.toml",
+            "[verify]\ntap = \"acme/homebrew-tap\"\nformula = \"tool\"\n",
+        );
+        let plan = plan(&context(root, None), Some("1.0.0"), Some("homebrew"), None)
+            .expect("explicit formula");
+        assert_eq!(
+            plan.targets,
+            vec![Target::Homebrew {
+                tap: "acme/homebrew-tap".to_string(),
+                formulas: vec!["tool".to_string()],
+            }]
+        );
+        // The control: the default formula is the crate name, so Cargo.toml
+        // is read and its parse error surfaces.
+        write(
+            root,
+            "vership.toml",
+            "[verify]\ntap = \"acme/homebrew-tap\"\n",
+        );
+        let err = error(plan_of(root, Some("homebrew")));
+        assert!(err.contains("Cargo.toml"), "{err}");
+    }
+
+    fn plan_of(root: &std::path::Path, only: Option<&str>) -> Result<Plan> {
+        plan(&context(root, None), Some("1.0.0"), only, None)
+    }
+
+    #[test]
+    fn a_detected_project_tolerates_an_unknown_configured_skip() {
+        // verify.skip is validated against a declared list only; a project
+        // whose targets are detected keeps the lenient reading it always had.
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        super::fixture::git(root, &["init", "-q"]);
+        super::fixture::git(
+            root,
+            &[
+                "remote",
+                "add",
+                "origin",
+                "https://github.com/acme/tool.git",
+            ],
+        );
+        write(root, "vership.toml", "[verify]\nskip = [\"tags\"]\n");
+        let plan = plan_of(root, Some("tag")).expect("lenient verify.skip");
+        assert_eq!(plan.targets, vec![Target::Tag]);
     }
 
     #[test]

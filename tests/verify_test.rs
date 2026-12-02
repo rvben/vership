@@ -144,7 +144,7 @@ fn an_independently_versioned_companion_is_not_part_of_this_release() {
     write(
         dir.path(),
         "packaging/python-identity/pyproject.toml",
-        "[project]\nname = \"mytool-identity\"\nversion = \"0.2.0\"\n",
+        "[project]\nname = \"mytool-identity\"\nversion = \"0.2.0\"\n[build-system]\nrequires = [\"hatchling\"]\nbuild-backend = \"hatchling.build\"\n",
     );
     let targets = detect_targets(
         dir.path(),
@@ -174,7 +174,7 @@ fn a_companion_pinned_to_the_release_version_is_verified() {
     write(
         dir.path(),
         "packaging/python-plugin/pyproject.toml",
-        "[project]\nname = \"mytool-plugin\"\nversion = \"1.2.3\"\n",
+        "[project]\nname = \"mytool-plugin\"\nversion = \"1.2.3\"\n[build-system]\nrequires = [\"hatchling\"]\nbuild-backend = \"hatchling.build\"\n",
     );
     let targets = detect_targets(
         dir.path(),
@@ -190,6 +190,48 @@ fn a_companion_pinned_to_the_release_version_is_verified() {
             .any(|t| matches!(t, Target::Pypi { name } if name == "mytool-plugin")),
         "got {targets:?}"
     );
+}
+
+#[test]
+fn a_sample_app_pinned_at_the_release_version_is_not_verified() {
+    // `uv init` gives every application 0.1.0 and no [build-system]. On a
+    // project's own 0.1.0 release that coincidence must not make a sample app
+    // a registry the release is checked against: nothing builds it as a
+    // package. A setup.py beside a manifest is a build all the same, so the
+    // legacy companion at the same version is still claimed.
+    let dir = tempfile::tempdir().unwrap();
+    wheel_from_subdirectory(dir.path());
+    write(
+        dir.path(),
+        "examples/tour/pyproject.toml",
+        "[project]\nname = \"mytool-tour\"\nversion = \"0.1.0\"\n",
+    );
+    write(
+        dir.path(),
+        "packaging/python-legacy/pyproject.toml",
+        "[project]\nname = \"mytool-legacy\"\nversion = \"0.1.0\"\n",
+    );
+    write(
+        dir.path(),
+        "packaging/python-legacy/setup.py",
+        "from setuptools import setup\nsetup()\n",
+    );
+    let targets = detect_targets(
+        dir.path(),
+        &VerifyConfig::default(),
+        Some("https://github.com/rvben/mytool"),
+        false,
+        Some("0.1.0"),
+    )
+    .unwrap();
+    let pypi: Vec<&str> = targets
+        .iter()
+        .filter_map(|t| match t {
+            Target::Pypi { name } => Some(name.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(pypi, vec!["mytool", "mytool-legacy"], "got {targets:?}");
 }
 
 #[test]
@@ -294,7 +336,7 @@ fn without_a_release_version_only_tag_derived_distributions_are_claimed() {
     write(
         dir.path(),
         "packaging/python-identity/pyproject.toml",
-        "[project]\nname = \"mytool-identity\"\nversion = \"0.2.0\"\n",
+        "[project]\nname = \"mytool-identity\"\nversion = \"0.2.0\"\n[build-system]\nrequires = [\"hatchling\"]\nbuild-backend = \"hatchling.build\"\n",
     );
     let targets = detect_targets(
         dir.path(),
