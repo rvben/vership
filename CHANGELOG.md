@@ -6,6 +6,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+## [0.5.34](https://github.com/rvben/vership/compare/v0.5.33...v0.5.34) - 2026-12-02
+
+### Fixed
+
+- **verify**: claim only built packages and read only wanted manifests ([1b6b94e](https://github.com/rvben/vership/commit/1b6b94ed3316edcbc676e6fccce02c98bfd3bbba))
+
 ## [0.5.33](https://github.com/rvben/vership/compare/v0.5.32...v0.5.33) - 2026-12-02
 
 ### Fixed
