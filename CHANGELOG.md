@@ -6,6 +6,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+## [0.5.33](https://github.com/rvben/vership/compare/v0.5.32...v0.5.33) - 2026-12-02
+
+### Fixed
+
+- **update-local**: keep packaged PyPI distributions current ([78c9468](https://github.com/rvben/vership/commit/78c94680117c3bf7eac12a390325b5468e80b593))
+
 ## [0.5.32](https://github.com/rvben/vership/compare/v0.5.31...v0.5.32) - 2026-11-19
 
 ### Added
