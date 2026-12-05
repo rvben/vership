@@ -685,13 +685,17 @@ fn execute(
                         .unwrap_or_default()
                 )));
             }
+            let mut notes_changed = false;
             if let Some(oid) = prepared_oid
                 && let Some(refreshed) = refresh_changelog(ctx, &plan, &oid, opts.dry_run)?
             {
                 prepared_existing = Some(refreshed);
+                notes_changed = true;
             }
             if !opts.dry_run {
-                git::commit_preparation(&ctx.repo, &tag)?;
+                if notes_changed {
+                    git::commit_preparation(&ctx.repo, &tag)?;
+                }
                 git::record_preparation(&ctx.repo, &tag)?;
             }
         }

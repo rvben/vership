@@ -194,6 +194,47 @@ fn prepared_release_refuses_new_head_and_refreshes_without_replaying_hooks() {
 }
 
 #[test]
+fn refreshing_a_prepared_release_without_new_notes_preserves_head() {
+    let dir = fixture();
+    let bare = TempDir::new().unwrap();
+    let root = dir.path();
+    git(bare.path(), &["init", "--bare"]);
+    git(
+        root,
+        &["remote", "add", "origin", bare.path().to_str().unwrap()],
+    );
+    git(root, &["push", "origin", "main", "--tags"]);
+    succeeds(root, &["--project", "agent", "bump", "patch", "--prepare"]);
+    commit(
+        root,
+        "agent/release.yml",
+        "pinned",
+        "ci: pin release dependency",
+    );
+    let reviewed_head = git(root, &["rev-parse", "HEAD"]);
+    let original_notes = fs::read(root.join("agent/CHANGELOG.md")).unwrap();
+
+    fails(
+        root,
+        &["--project", "agent", "release", "--no-push"],
+        "HEAD advanced",
+    );
+    succeeds(root, &["--project", "agent", "release", "--prepare"]);
+    assert_eq!(git(root, &["rev-parse", "HEAD"]), reviewed_head);
+    assert_eq!(
+        fs::read(root.join("agent/CHANGELOG.md")).unwrap(),
+        original_notes
+    );
+    succeeds(root, &["--project", "agent", "release"]);
+    assert_eq!(git(root, &["rev-parse", "agent-v0.4.2^{}"]), reviewed_head);
+    assert_eq!(
+        git(bare.path(), &["rev-parse", "agent-v0.4.2^{}"]),
+        reviewed_head
+    );
+    assert_eq!(git(bare.path(), &["rev-parse", "main"]), reviewed_head);
+}
+
+#[test]
 fn resume_preserves_foreign_staged_and_unstaged_files() {
     for staged in [false, true] {
         let dir = fixture();
@@ -637,7 +678,13 @@ fn refresh_adds_new_project_changes_to_the_prepared_notes() {
         "second",
         "fix: added after preparation",
     );
+    let previous_head = git(root, &["rev-parse", "HEAD"]);
     succeeds(root, &["--project", "agent", "release", "--prepare"]);
+    assert_eq!(git(root, &["rev-parse", "HEAD^"]), previous_head);
+    assert_eq!(
+        git(root, &["diff", "--name-only", "HEAD^", "HEAD"]),
+        "agent/CHANGELOG.md"
+    );
     let log = fs::read_to_string(root.join("agent/CHANGELOG.md")).unwrap();
     assert_eq!(log.matches("original feature").count(), 1);
     assert_eq!(log.matches("added after preparation").count(), 1);

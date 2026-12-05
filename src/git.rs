@@ -486,7 +486,6 @@ pub(crate) fn commit_preparation(root: &Path, tag: &str) -> Result<()> {
         root,
         &[
             "commit",
-            "--allow-empty",
             "-m",
             &format!("chore: refresh release preparation for {tag}\n\nVership-Release: {tag}"),
         ],

@@ -390,7 +390,8 @@ that is never pushed. If HEAD moves afterward,
 `release` refuses to tag it. Review the new content and run `release --prepare`
 to refresh preparation for the **same version**, then `release`. Refresh updates
 the prepared section for intervening project commits and preserves its curated
-notes. An amended or rebased preparation also requires explicit refresh. Prepare
+notes. When the notes do not change, refresh updates only the local preparation
+ref, without creating a commit. An amended or rebased preparation also requires explicit refresh. Prepare
 one project at a time: a release refuses to push another project's unfinished
 release commit. Refreshing and
 retrying an unpublished local tag do not replay bump hooks or artifacts.
