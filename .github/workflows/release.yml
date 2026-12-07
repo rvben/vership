@@ -62,7 +62,7 @@ jobs:
           fi
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
-          toolchain: 1.100.0
+          toolchain: 1.100.0  # upd: github-releases rust-lang/rust
           components: rustfmt, clippy
       - run: cargo check --locked
       - run: cargo test
@@ -95,7 +95,7 @@ jobs:
         run: echo "CARGO_TARGET_DIR=${RUNNER_TEMP}/vership-target-${GITHUB_RUN_ID}-${{ matrix.target }}" >> "$GITHUB_ENV"
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
-          toolchain: 1.100.0
+          toolchain: 1.100.0  # upd: github-releases rust-lang/rust
           components: rustfmt, clippy
           targets: ${{ matrix.target }}
       - name: Install cross-compilation tools
@@ -193,7 +193,7 @@ jobs:
           path: /tmp/artifacts
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
-          toolchain: 1.100.0
+          toolchain: 1.100.0  # upd: github-releases rust-lang/rust
           components: rustfmt, clippy
       - name: Authenticate to crates.io via Trusted Publishing
         id: crates_io_auth
