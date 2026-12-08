@@ -70,8 +70,8 @@ jobs:
   build:
     timeout-minutes: 60
     needs: test
-    # Guard: self-hosted runners only execute on trusted events (tag push,
-    # workflow_dispatch). Fork PRs must never dispatch jobs to self-hosted.
+    # Guard: release builds run on tag pushes and workflow_dispatch, not on
+    # pull requests.
     if: github.event_name != 'pull_request'
     strategy:
       matrix:
@@ -81,18 +81,14 @@ jobs:
           - target: aarch64-unknown-linux-gnu
             os: ubuntu-latest
           - target: x86_64-apple-darwin
-            os: [self-hosted, macOS, ARM64]
+            os: macos-latest
           - target: aarch64-apple-darwin
-            os: [self-hosted, macOS, ARM64]
+            os: macos-latest
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-          clean: false
-      - name: Isolate Cargo build output
-        shell: bash
-        run: echo "CARGO_TARGET_DIR=${RUNNER_TEMP}/vership-target-${GITHUB_RUN_ID}-${{ matrix.target }}" >> "$GITHUB_ENV"
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
           toolchain: 1.100.1  # upd: github-releases rust-lang/rust
@@ -129,17 +125,11 @@ jobs:
       - name: Package binary
         run: |
           ARCHIVE_NAME="vership-$GITHUB_REF_NAME-${{ matrix.target }}"
-          # Self-hosted runners share one workspace across matrix jobs and keep
-          # it between runs, so the workspace root holds archives belonging to
-          # other targets and other refs. Stage each archive under a private
-          # directory so packaging sees only this job's own output.
-          STAGE="${RUNNER_TEMP}/pkg-${{ github.run_id }}-${{ matrix.target }}"
-          rm -rf "${STAGE}"
-          mkdir -p "${STAGE}/${ARCHIVE_NAME}"
-          cp "${CARGO_TARGET_DIR}/${{ matrix.target }}/release/vership" "${STAGE}/${ARCHIVE_NAME}/"
-          tar czf "${STAGE}/${ARCHIVE_NAME}.tar.gz" -C "${STAGE}" "${ARCHIVE_NAME}"
-          (cd "${STAGE}" && shasum -a 256 "${ARCHIVE_NAME}.tar.gz" > "${ARCHIVE_NAME}.tar.gz.sha256")
-          echo "ARCHIVE_PATH=${STAGE}/${ARCHIVE_NAME}" >> "$GITHUB_ENV"
+          mkdir -p "${ARCHIVE_NAME}"
+          cp "target/${{ matrix.target }}/release/vership" "${ARCHIVE_NAME}/"
+          tar czf "${ARCHIVE_NAME}.tar.gz" "${ARCHIVE_NAME}"
+          shasum -a 256 "${ARCHIVE_NAME}.tar.gz" > "${ARCHIVE_NAME}.tar.gz.sha256"
+          echo "ARCHIVE_PATH=${ARCHIVE_NAME}" >> "$GITHUB_ENV"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: build-${{ matrix.target }}
@@ -153,7 +143,7 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: wheel-${{ matrix.target }}
-          path: ${{ runner.temp }}/vership-target-${{ github.run_id }}-${{ matrix.target }}/wheels/*.whl
+          path: target/wheels/*.whl
 
   sdist:
     timeout-minutes: 20
