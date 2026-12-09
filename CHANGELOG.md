@@ -6,6 +6,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+## [0.5.36](https://github.com/rvben/vership/compare/v0.5.35...v0.5.36) - 2026-12-09
+
+### Fixed
+
+- **update-local**: attribute cargo executables by cargo's own install record ([63eae30](https://github.com/rvben/vership/commit/63eae30c7e491fee3f61f3448787b1bc7a75da20))
+- **update-local**: report a path install of this project at the release's version instead of calling it current ([0d033e7](https://github.com/rvben/vership/commit/0d033e750342655fb505b4c74b72e5c4365b08f3))
+
 ## [0.5.35](https://github.com/rvben/vership/compare/v0.5.34...v0.5.35) - 2026-12-09
 
 ### Fixed
