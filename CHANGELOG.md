@@ -6,6 +6,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+## [0.5.35](https://github.com/rvben/vership/compare/v0.5.34...v0.5.35) - 2026-12-09
+
+### Fixed
+
+- **verify**: report a registry that refuses access as unverifiable, not missing ([60289b9](https://github.com/rvben/vership/commit/60289b9747d934633011f1802c3a120d394d024e))
+- **release**: avoid empty preparation refresh commits ([7d3662d](https://github.com/rvben/vership/commit/7d3662dca8e5e5d56d5dbbc5b188d9b4944ecd0a))
+
 ## [0.5.34](https://github.com/rvben/vership/compare/v0.5.33...v0.5.34) - 2026-12-02
 
 ### Fixed
