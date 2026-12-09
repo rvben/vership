@@ -131,44 +131,297 @@ fn parse_cargo_header(line: &str) -> Option<CargoEntry> {
 /// we cannot reproduce with a plain `cargo install`: a git URL, an alternate
 /// registry.
 fn classify_cargo_source(source: &str) -> Source {
-    if source.starts_with('/') {
+    if is_absolute_dir(source, cfg!(windows)) {
         Source::Path(PathBuf::from(source))
     } else {
         Source::Foreign(source.to_string())
     }
 }
 
-/// The directory `cargo install` puts executables in, resolved the way cargo
-/// resolves it: `CARGO_INSTALL_ROOT`, then `install.root` from the cargo
-/// config, then `CARGO_HOME`, then `~/.cargo`.
-pub(crate) fn cargo_bin_dir(
-    env: impl Fn(&str) -> Option<String>,
-    read: impl Fn(&Path) -> Option<String>,
-) -> Option<PathBuf> {
-    if let Some(root) = env("CARGO_INSTALL_ROOT") {
-        return Some(PathBuf::from(root).join("bin"));
+/// Whether the install list's `source` is an absolute directory as cargo
+/// prints one on this system: `/...` on unix, a drive (`C:\...`) or a share
+/// (`\\server\...`) on Windows.
+fn is_absolute_dir(source: &str, windows: bool) -> bool {
+    if !windows {
+        return source.starts_with('/');
     }
-    let cargo_home = env("CARGO_HOME")
-        .map(PathBuf::from)
-        .or_else(|| env("HOME").map(|h| PathBuf::from(h).join(".cargo")))?;
-    for name in ["config.toml", "config"] {
-        let Some(content) = read(&cargo_home.join(name)) else {
-            continue;
-        };
-        if let Some(root) = parse_cargo_install_root(&content) {
-            return Some(PathBuf::from(root).join("bin"));
-        }
-    }
-    Some(cargo_home.join("bin"))
+    let drive = source.as_bytes();
+    source.starts_with(r"\\")
+        || (drive.len() >= 3
+            && drive[0].is_ascii_alphabetic()
+            && drive[1] == b':'
+            && matches!(drive[2], b'\\' | b'/'))
 }
 
-fn parse_cargo_install_root(config: &str) -> Option<String> {
-    let value: toml::Value = toml::from_str(config).ok()?;
-    value
-        .get("install")?
-        .get("root")?
-        .as_str()
-        .map(str::to_string)
+/// What `cargo_bin_paths` reads the filesystem through, so the tests drive a
+/// fake one.
+pub(crate) struct CargoLookup<'a> {
+    /// A file's text, or `None` when it cannot be read.
+    pub read: &'a dyn Fn(&Path) -> Option<String>,
+    /// The path with every symlink resolved, or `None` when nothing is there.
+    pub canonical: &'a dyn Fn(&Path) -> Option<PathBuf>,
+    /// Where a symlink points, as written in it; `None` for anything else.
+    pub read_link: &'a dyn Fn(&Path) -> Option<PathBuf>,
+    /// What a version manager's shim of a name hands off to (see
+    /// `pathscan::mise_shim_target`); `None` for a program itself.
+    pub dispatch: &'a dyn Fn(&Path, &str) -> Option<PathBuf>,
+    /// Cargo's default install roots (see [`default_roots`]), tried for every
+    /// copy after the roots its own path leads to.
+    pub roots: &'a [PathBuf],
+}
+
+/// The install roots cargo may use, in its own order: `$CARGO_INSTALL_ROOT`,
+/// else an `install.root` of its configuration, else `$CARGO_HOME`, else
+/// `~/.cargo`. All of them are returned, as a root is only ever a candidate,
+/// and only absolute ones, as a relative one depends on where cargo was run.
+pub(crate) fn default_roots(
+    install_root: Option<std::ffi::OsString>,
+    configured: Vec<PathBuf>,
+    cargo_home: Option<std::ffi::OsString>,
+    home: Option<PathBuf>,
+) -> Vec<PathBuf> {
+    let mut roots: Vec<PathBuf> = Vec::new();
+    let given = install_root
+        .map(PathBuf::from)
+        .into_iter()
+        .chain(configured)
+        .chain(cargo_home.map(PathBuf::from));
+    for root in given.chain(home.map(|home| home.join(".cargo"))) {
+        if root.is_absolute() && !roots.contains(&root) {
+            roots.push(root);
+        }
+    }
+    roots
+}
+
+/// Every `install.root` named in cargo's configuration files under
+/// `cargo_home`: the older `config`, which cargo reads when both exist, then
+/// `config.toml`. Both are kept, as a root is only a candidate.
+pub(crate) fn configured_roots(
+    cargo_home: &Path,
+    read: impl Fn(&Path) -> Option<String>,
+) -> Vec<PathBuf> {
+    ["config", "config.toml"]
+        .iter()
+        .filter_map(|name| {
+            let text = read(&cargo_home.join(name))?;
+            let value: toml::Value = toml::from_str(&text).ok()?;
+            value
+                .get("install")?
+                .get("root")?
+                .as_str()
+                .map(PathBuf::from)
+        })
+        .collect()
+}
+
+/// The longest chain of symlinks followed before giving up, as the kernel does.
+const MAX_SYMLINK_HOPS: usize = 40;
+
+/// The executables reachable on `path_dirs` that this cargo install put there,
+/// as their canonical paths.
+///
+/// Cargo installs an executable as `<root>/bin/<name>` and records it in
+/// `<root>/.crates.toml`, the file `cargo install --list` reads back. A copy
+/// on `$PATH`, or the executable a mise shim there hands off to, is this
+/// install's when some root records this package, version and source providing
+/// that executable, and that root's `bin/<name>` is this very file. The roots
+/// tried are where the copy's symlinks lead hop by hop and where it finally
+/// resolves, so a symlink into a root and a root whose `bin` is itself a
+/// symlink are both recognised, and then cargo's default roots, which find a
+/// copy reached only through a directory that root's `bin` points to.
+/// Cargo's configuration files are not resolved (`install.root`, config
+/// includes and relative paths, each with rules that vary by cargo version):
+/// a root is only a candidate, so a wrong guess finds nothing rather than
+/// crediting this install with a copy another install built.
+pub(crate) fn cargo_bin_paths(
+    entry: &CargoEntry,
+    path_dirs: &[PathBuf],
+    fs: &CargoLookup,
+) -> Vec<PathBuf> {
+    let mut found: Vec<PathBuf> = Vec::new();
+    for bin in &entry.bins {
+        for dir in path_dirs {
+            let mut start = dir.join(bin);
+            let Some(mut real) = (fs.canonical)(&start) else {
+                continue;
+            };
+            if let Some(target) = (fs.dispatch)(&real, bin) {
+                let Some(resolved) = (fs.canonical)(&target) else {
+                    continue;
+                };
+                start = target;
+                real = resolved;
+            }
+            if found.contains(&real) {
+                continue;
+            }
+            let recorded = candidate_roots(&start, &real, fs)
+                .iter()
+                .any(|root| root_owns(root, bin, &real, entry, fs));
+            if recorded {
+                found.push(real);
+            }
+        }
+        // A default root's copy is the install's even where `$PATH` reaches it
+        // only under another name, such as an alias symlinked to it.
+        for root in fs.roots {
+            let Some(real) = (fs.canonical)(&root.join("bin").join(bin)) else {
+                continue;
+            };
+            if !found.contains(&real) && root_owns(root, bin, &real, entry, fs) {
+                found.push(real);
+            }
+        }
+    }
+    found
+}
+
+/// Whether `root` holds `real` as its `bin/<bin>` and records it in its
+/// `.crates.toml` as installed by `entry`.
+fn root_owns(root: &Path, bin: &str, real: &Path, entry: &CargoEntry, fs: &CargoLookup) -> bool {
+    (fs.canonical)(&root.join("bin").join(bin)).as_deref() == Some(real)
+        && (fs.read)(&root.join(".crates.toml"))
+            .is_some_and(|text| crates_toml_records(&text, entry, bin))
+}
+
+/// The install roots a copy at `start` may belong to: the directory above each
+/// `bin` directory its symlink chain passes through, then above the `bin` it
+/// finally resolves into.
+fn candidate_roots(start: &Path, real: &Path, fs: &CargoLookup) -> Vec<PathBuf> {
+    let root_of = |path: &Path| {
+        path.parent()
+            .filter(|parent| parent.file_name() == Some("bin".as_ref()))
+            .and_then(Path::parent)
+            .map(Path::to_path_buf)
+    };
+    let mut roots: Vec<PathBuf> = Vec::new();
+    let mut hop = start.to_path_buf();
+    for _ in 0..MAX_SYMLINK_HOPS {
+        roots.extend(root_of(&hop));
+        let Some(next) = (fs.read_link)(&hop) else {
+            break;
+        };
+        hop = match hop.parent() {
+            Some(parent) if next.is_relative() => parent.join(next),
+            _ => next,
+        };
+    }
+    roots.extend(root_of(real));
+    for root in fs.roots {
+        if !roots.contains(root) {
+            roots.push(root.clone());
+        }
+    }
+    roots.dedup();
+    roots
+}
+
+/// Whether a `.crates.toml` records `bin` as installed by `entry`'s package at
+/// its version from its source. Its `[v1]` table keys an install as
+/// `"<name> <version> (<source id>)"` and lists the executables it put in the
+/// root's `bin`.
+fn crates_toml_records(text: &str, entry: &CargoEntry, bin: &str) -> bool {
+    let Ok(value) = toml::from_str::<toml::Value>(text) else {
+        return false;
+    };
+    let Some(installs) = value.get("v1").and_then(toml::Value::as_table) else {
+        return false;
+    };
+    installs.iter().any(|(key, bins)| {
+        let mut words = key.splitn(3, ' ');
+        words.next() == Some(entry.name.as_str())
+            && words.next() == Some(entry.version.as_str())
+            && words
+                .next()
+                .and_then(|source| source.strip_prefix('(')?.strip_suffix(')'))
+                .is_some_and(|source| same_source(source, &entry.source))
+            && bins
+                .as_array()
+                .is_some_and(|bins| bins.iter().any(|b| b.as_str() == Some(bin)))
+    })
+}
+
+/// Whether a `.crates.toml` source id names the source `cargo install --list`
+/// printed for an install. The list prints nothing for crates.io, the plain
+/// directory for a path, `<url>#<short commit>` for git, and
+/// ``registry `<index>` `` for an alternate registry, where the record keeps
+/// `registry+<crates.io index>`, `path+file://<percent-encoded dir>`,
+/// `git+<url>#<full commit>` and `registry+<index>` (a sparse index is
+/// printed with its `sparse+` prefix, as it is recorded). A registry printed
+/// by its name cannot be told from another, and matches nothing.
+fn same_source(id: &str, source: &Source) -> bool {
+    const CRATES_IO: [&str; 2] = [
+        "registry+https://github.com/rust-lang/crates.io-index",
+        "sparse+https://index.crates.io/",
+    ];
+    match source {
+        Source::Registry => CRATES_IO.contains(&id),
+        Source::Path(dir) => id
+            .strip_prefix("path+file://")
+            .and_then(|url| file_url_path(url, cfg!(windows)))
+            .is_some_and(|recorded| Path::new(&recorded) == dir),
+        Source::Foreign(printed) => match id.strip_prefix("git+") {
+            Some(git) => match (git.rsplit_once('#'), printed.rsplit_once('#')) {
+                (Some((url, commit)), Some((printed_url, short))) => {
+                    url == printed_url && !short.is_empty() && commit.starts_with(short)
+                }
+                _ => false,
+            },
+            None => printed
+                .strip_prefix("registry `")
+                .and_then(|rest| rest.strip_suffix('`'))
+                .is_some_and(|index| {
+                    if index.starts_with("sparse+") {
+                        id == index
+                    } else {
+                        index.contains("://") && id.strip_prefix("registry+") == Some(index)
+                    }
+                }),
+        },
+    }
+}
+
+/// The directory a `file://` URL names, given what follows the scheme, as
+/// this system spells it: the decoded path on unix, and on Windows a drive
+/// path (`/C:/a` is `C:\a`) or a share (`server/s` is `\\server\s`). `None` when
+/// it is malformed or names no directory here.
+fn file_url_path(url: &str, windows: bool) -> Option<String> {
+    let path = percent_decode(url)?;
+    if !windows {
+        return path.starts_with('/').then_some(path);
+    }
+    let drive = path.as_bytes();
+    if drive.len() >= 3
+        && drive[0] == b'/'
+        && drive[1].is_ascii_alphabetic()
+        && drive[2] == b':'
+        && matches!(drive.get(3), None | Some(b'/'))
+    {
+        return Some(path[1..].replace('/', "\\"));
+    }
+    if path.starts_with('/') || path.is_empty() {
+        return None;
+    }
+    Some(format!(r"\\{}", path.replace('/', "\\")))
+}
+
+/// A percent-encoded URL path decoded to its text; `None` when malformed.
+fn percent_decode(text: &str) -> Option<String> {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            let hex = std::str::from_utf8(bytes.get(i + 1..i + 3)?).ok()?;
+            out.push(u8::from_str_radix(hex, 16).ok()?);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
 }
 
 fn probe_cargo(name: &str) -> Option<Install> {
@@ -188,24 +441,37 @@ fn probe_cargo_all(names: &[String]) -> Vec<Install> {
         return Vec::new();
     }
     let entries = parse_cargo_install_list(&stdout);
-    let bin_dir = cargo_bin_dir(
-        |key| std::env::var(key).ok(),
-        |path| std::fs::read_to_string(path).ok(),
+    let path_dirs: Vec<PathBuf> = std::env::var_os("PATH")
+        .map(|path| std::env::split_paths(&path).collect())
+        .unwrap_or_default();
+    let cargo_home = std::env::var_os("CARGO_HOME");
+    let home_dir = cargo_home
+        .clone()
+        .map(PathBuf::from)
+        .or_else(|| dirs::home_dir().map(|home| home.join(".cargo")));
+    let roots = default_roots(
+        std::env::var_os("CARGO_INSTALL_ROOT"),
+        home_dir
+            .map(|dir| configured_roots(&dir, |path| std::fs::read_to_string(path).ok()))
+            .unwrap_or_default(),
+        cargo_home,
+        dirs::home_dir(),
     );
     names
         .iter()
         .filter_map(|name| entries.iter().find(|e| &e.name == name))
         .map(|entry| {
-            let bin_paths = bin_dir
-                .as_ref()
-                .map(|dir| {
-                    entry
-                        .bins
-                        .iter()
-                        .filter_map(|bin| canonical(&dir.join(bin)))
-                        .collect()
-                })
-                .unwrap_or_default();
+            let bin_paths = cargo_bin_paths(
+                entry,
+                &path_dirs,
+                &CargoLookup {
+                    read: &|path| std::fs::read_to_string(path).ok(),
+                    canonical: &canonical,
+                    read_link: &|path| std::fs::read_link(path).ok(),
+                    dispatch: &super::pathscan::mise_shim_target,
+                    roots: &roots,
+                },
+            );
             Install {
                 manager: Manager::Cargo,
                 package: entry.name.clone(),
@@ -668,30 +934,649 @@ cargo-edit v0.13.2:
         assert!(parse_cargo_install_list("").is_empty());
     }
 
+    /// A filesystem of symlinks and files for `cargo_bin_paths`: `links` maps a
+    /// path to what it points at (absolute, or relative to the link's
+    /// directory), `files` are the regular files and
+    /// their text, and `shims` maps a mise binary's path to the target it
+    /// dispatches every name to.
+    struct FakeFs {
+        links: Vec<(&'static str, &'static str)>,
+        files: Vec<(&'static str, String)>,
+        shims: Vec<(&'static str, &'static str)>,
+    }
+
+    impl FakeFs {
+        /// Resolve every symlink in `path`, component by component.
+        fn canonical(&self, path: &Path) -> Option<PathBuf> {
+            let mut out = PathBuf::from("/");
+            let mut pending: Vec<PathBuf> = path
+                .components()
+                .skip(1)
+                .map(|c| PathBuf::from(c.as_os_str()))
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+                .collect();
+            let mut hops = 0;
+            while let Some(part) = pending.pop() {
+                if part == Path::new("..") {
+                    out.pop();
+                    continue;
+                }
+                let next = out.join(&part);
+                if let Some((_, to)) = self.links.iter().find(|(from, _)| Path::new(from) == next) {
+                    hops += 1;
+                    if hops > 40 {
+                        return None;
+                    }
+                    let to = Path::new(to);
+                    pending.extend(
+                        to.components()
+                            .skip(usize::from(to.is_absolute()))
+                            .map(|c| PathBuf::from(c.as_os_str()))
+                            .collect::<Vec<_>>()
+                            .into_iter()
+                            .rev(),
+                    );
+                    if to.is_absolute() {
+                        out = PathBuf::from("/");
+                    }
+                } else {
+                    out = next;
+                }
+            }
+            let is_file = self.files.iter().any(|(f, _)| Path::new(f) == out);
+            let is_dir = self
+                .files
+                .iter()
+                .any(|(f, _)| Path::new(f).starts_with(&out) && Path::new(f) != out);
+            (is_file || is_dir).then_some(out)
+        }
+
+        fn lookup(&self) -> CargoLookup<'_> {
+            CargoLookup {
+                read: Box::leak(Box::new(|path: &Path| {
+                    let real = self.canonical(path)?;
+                    self.files
+                        .iter()
+                        .find(|(f, _)| Path::new(f) == real)
+                        .map(|(_, text)| text.clone())
+                })),
+                canonical: Box::leak(Box::new(|path: &Path| self.canonical(path))),
+                read_link: Box::leak(Box::new(|path: &Path| {
+                    self.links
+                        .iter()
+                        .find(|(from, _)| Path::new(from) == path)
+                        .map(|(_, to)| PathBuf::from(to))
+                })),
+                dispatch: Box::leak(Box::new(|real: &Path, _name: &str| {
+                    self.shims
+                        .iter()
+                        .find(|(mise, _)| Path::new(mise) == real)
+                        .map(|(_, to)| PathBuf::from(to))
+                })),
+                roots: &[],
+            }
+        }
+
+        fn found(&self, entry: &CargoEntry, dirs: &[&str]) -> Vec<PathBuf> {
+            self.found_with_roots(entry, dirs, &[])
+        }
+
+        /// What is found with `roots` as cargo's default install roots.
+        fn found_with_roots(
+            &self,
+            entry: &CargoEntry,
+            dirs: &[&str],
+            roots: &[&str],
+        ) -> Vec<PathBuf> {
+            let dirs: Vec<PathBuf> = dirs.iter().map(PathBuf::from).collect();
+            let roots: Vec<PathBuf> = roots.iter().map(PathBuf::from).collect();
+            let lookup = CargoLookup {
+                roots: &roots,
+                ..self.lookup()
+            };
+            cargo_bin_paths(entry, &dirs, &lookup)
+        }
+    }
+
+    fn demo(source: Source) -> CargoEntry {
+        CargoEntry {
+            name: "demo".to_string(),
+            version: "0.3.1".to_string(),
+            source,
+            bins: vec!["demo".to_string()],
+        }
+    }
+
+    const CRATES_IO: &str = "registry+https://github.com/rust-lang/crates.io-index";
+
+    fn record(key: &str, bin: &str) -> String {
+        format!("[v1]\n\"{key}\" = [\"{bin}\"]\n")
+    }
+
     #[test]
-    fn cargo_bin_dir_prefers_install_root_then_config_then_cargo_home() {
-        let no_config = |_: &Path| None;
-        let explicit = cargo_bin_dir(
-            |k| match k {
-                "CARGO_INSTALL_ROOT" => Some("/opt/installs".to_string()),
-                "CARGO_HOME" => Some("/home/u/.cargo".to_string()),
-                _ => None,
-            },
-            no_config,
+    fn a_path_copy_is_cargos_when_its_roots_install_record_lists_it() {
+        let fs = FakeFs {
+            links: vec![
+                ("/home/u/bin/demo", "/opt/a/bin/demo"),
+                ("/a", "/opt/a/bin"),
+                ("/old", "/opt/old/bin"),
+                ("/other", "/opt/other/bin"),
+                ("/nobin", "/opt/nobin/bin"),
+                // Not in a `bin` directory, though `/opt/flat` records it:
+                // cargo never installs one there.
+                ("/flat/demo", "/opt/flat/lib/demo"),
+                // Renamed on the way: not the file the root's `bin/demo` is.
+                ("/renamed/demo", "/opt/a/bin/demo-old"),
+            ],
+            files: vec![
+                ("/opt/a/bin/demo", String::new()),
+                ("/opt/a/bin/demo-old", String::new()),
+                (
+                    "/opt/a/.crates.toml",
+                    record(&format!("demo 0.3.1 ({CRATES_IO})"), "demo"),
+                ),
+                ("/opt/old/bin/demo", String::new()),
+                (
+                    "/opt/old/.crates.toml",
+                    record(&format!("demo 0.3.0 ({CRATES_IO})"), "demo"),
+                ),
+                ("/opt/other/bin/demo", String::new()),
+                (
+                    "/opt/other/.crates.toml",
+                    record(&format!("other 0.3.1 ({CRATES_IO})"), "demo"),
+                ),
+                ("/opt/nobin/bin/demo", String::new()),
+                (
+                    "/opt/nobin/.crates.toml",
+                    record(&format!("demo 0.3.1 ({CRATES_IO})"), "democtl"),
+                ),
+                ("/opt/flat/lib/demo", String::new()),
+                (
+                    "/opt/flat/.crates.toml",
+                    record(&format!("demo 0.3.1 ({CRATES_IO})"), "demo"),
+                ),
+            ],
+            shims: vec![],
+        };
+        let entry = demo(Source::Registry);
+        // A symlink into the root and the root's own copy are one executable.
+        assert_eq!(
+            fs.found(&entry, &["/home/u/bin", "/a"]),
+            vec![PathBuf::from("/opt/a/bin/demo")]
         );
-        assert_eq!(explicit, Some(PathBuf::from("/opt/installs/bin")));
-
-        let from_config = cargo_bin_dir(
-            |k| (k == "CARGO_HOME").then(|| "/home/u/.cargo".to_string()),
-            |path| {
-                (path == Path::new("/home/u/.cargo/config.toml"))
-                    .then(|| "[install]\nroot = \"/opt/from-config\"\n".to_string())
-            },
+        // Through a linked directory, only the resolved file is in a `bin`.
+        assert_eq!(
+            fs.found(&entry, &["/a"]),
+            vec![PathBuf::from("/opt/a/bin/demo")]
         );
-        assert_eq!(from_config, Some(PathBuf::from("/opt/from-config/bin")));
+        for dir in ["/old", "/other", "/nobin", "/flat", "/renamed", "/missing"] {
+            assert_eq!(fs.found(&entry, &[dir]), Vec::<PathBuf>::new(), "{dir}");
+        }
+    }
 
-        let default = cargo_bin_dir(|k| (k == "HOME").then(|| "/home/u".to_string()), no_config);
-        assert_eq!(default, Some(PathBuf::from("/home/u/.cargo/bin")));
+    #[test]
+    fn a_copy_built_from_another_source_is_not_this_installs() {
+        let git = "git+https://github.com/u/demo#9e3bc12fbfaadc3fd39214cf11d09829937f85b1";
+        let fs = FakeFs {
+            links: vec![],
+            files: vec![
+                ("/reg/bin/demo", String::new()),
+                (
+                    "/reg/.crates.toml",
+                    record(&format!("demo 0.3.1 ({CRATES_IO})"), "demo"),
+                ),
+                ("/git/bin/demo", String::new()),
+                (
+                    "/git/.crates.toml",
+                    record(&format!("demo 0.3.1 ({git})"), "demo"),
+                ),
+                ("/src/bin/demo", String::new()),
+                (
+                    "/src/.crates.toml",
+                    record("demo 0.3.1 (path+file:///Users/u/my%20demo)", "demo"),
+                ),
+            ],
+            shims: vec![],
+        };
+        let all = ["/reg/bin", "/git/bin", "/src/bin"];
+        assert_eq!(
+            fs.found(&demo(Source::Registry), &all),
+            vec![PathBuf::from("/reg/bin/demo")]
+        );
+        assert_eq!(
+            fs.found(
+                &demo(Source::Foreign(
+                    "https://github.com/u/demo#9e3bc12f".to_string()
+                )),
+                &all
+            ),
+            vec![PathBuf::from("/git/bin/demo")]
+        );
+        assert_eq!(
+            fs.found(
+                &demo(Source::Foreign(
+                    "https://github.com/u/demo#0000000f".to_string()
+                )),
+                &all
+            ),
+            Vec::<PathBuf>::new(),
+            "another commit of the same repository"
+        );
+        assert_eq!(
+            fs.found(&demo(Source::Path(PathBuf::from("/Users/u/my demo"))), &all),
+            vec![PathBuf::from("/src/bin/demo")]
+        );
+        assert_eq!(
+            fs.found(&demo(Source::Path(PathBuf::from("/Users/u/other"))), &all),
+            Vec::<PathBuf>::new()
+        );
+    }
+
+    #[test]
+    fn a_root_whose_bin_is_a_symlink_is_still_that_roots() {
+        let fs = FakeFs {
+            // `<root>/bin` points at a shared directory, which has no record of
+            // its own; the record stays in the configured root.
+            links: vec![("/home/u/.cargo/bin", "/home/u/.local/bin")],
+            files: vec![
+                ("/home/u/.local/bin/demo", String::new()),
+                (
+                    "/home/u/.cargo/.crates.toml",
+                    record(&format!("demo 0.3.1 ({CRATES_IO})"), "demo"),
+                ),
+            ],
+            shims: vec![],
+        };
+        let entry = demo(Source::Registry);
+        let real = vec![PathBuf::from("/home/u/.local/bin/demo")];
+        assert_eq!(fs.found(&entry, &["/home/u/.cargo/bin"]), real);
+        // Reached through the shared directory, only cargo's default root
+        // leads back to the record.
+        assert_eq!(
+            fs.found(&entry, &["/home/u/.local/bin"]),
+            Vec::<PathBuf>::new()
+        );
+        assert_eq!(
+            fs.found_with_roots(&entry, &["/home/u/.local/bin"], &["/home/u/.cargo"]),
+            real
+        );
+        // A default root whose `bin` holds another file is not this copy's,
+        // whatever it records.
+        assert_eq!(
+            fs.found_with_roots(&entry, &["/home/u/.local/bin"], &["/home/u/other"]),
+            Vec::<PathBuf>::new()
+        );
+    }
+
+    #[test]
+    fn a_default_root_must_hold_the_copy_and_record_it() {
+        let fs = FakeFs {
+            links: vec![],
+            files: vec![
+                ("/home/u/.local/bin/demo", String::new()),
+                ("/home/u/.cargo/bin/demo", String::new()),
+                (
+                    "/home/u/.cargo/.crates.toml",
+                    record(&format!("demo 0.3.1 ({CRATES_IO})"), "demo"),
+                ),
+                ("/opt/tools/bin/other", String::new()),
+                (
+                    "/opt/tools/.crates.toml",
+                    record(&format!("demo 0.3.1 ({CRATES_IO})"), "demo"),
+                ),
+            ],
+            shims: vec![],
+        };
+        let entry = demo(Source::Registry);
+        // A hand-placed copy beside, not in, the root that records the package
+        // is not credited; the root's own copy is, though no PATH entry has it.
+        assert_eq!(
+            fs.found_with_roots(
+                &entry,
+                &["/home/u/.local/bin"],
+                &["/home/u/.cargo", "/opt/tools"]
+            ),
+            vec![PathBuf::from("/home/u/.cargo/bin/demo")]
+        );
+        // The root's own copy is found once, however many ways lead to it.
+        assert_eq!(
+            fs.found_with_roots(&entry, &["/home/u/.cargo/bin"], &["/home/u/.cargo"]),
+            vec![PathBuf::from("/home/u/.cargo/bin/demo")]
+        );
+    }
+
+    // Rooted paths without a drive are not absolute on Windows.
+    #[cfg(unix)]
+    #[test]
+    fn cargos_default_roots_come_from_its_environment() {
+        let os = |s: &str| Some(std::ffi::OsString::from(s));
+        assert_eq!(
+            default_roots(
+                os("/opt/root"),
+                vec![PathBuf::from("/opt/configured")],
+                os("/opt/home"),
+                Some(PathBuf::from("/home/u"))
+            ),
+            vec![
+                PathBuf::from("/opt/root"),
+                PathBuf::from("/opt/configured"),
+                PathBuf::from("/opt/home"),
+                PathBuf::from("/home/u/.cargo"),
+            ]
+        );
+        assert_eq!(
+            default_roots(
+                None,
+                Vec::new(),
+                os("/home/u/.cargo"),
+                Some(PathBuf::from("/home/u"))
+            ),
+            vec![PathBuf::from("/home/u/.cargo")]
+        );
+        // A relative root depends on where cargo ran, so it is no candidate.
+        assert_eq!(
+            default_roots(
+                os("rel/root"),
+                vec![PathBuf::from("rel/configured")],
+                None,
+                None
+            ),
+            Vec::<PathBuf>::new()
+        );
+    }
+
+    #[test]
+    fn the_configured_install_roots_are_read_from_cargos_config() {
+        let home = Path::new("cargo-home");
+        let files = |found: &'static [(&'static str, &'static str)]| {
+            move |path: &Path| {
+                found
+                    .iter()
+                    .find(|(name, _)| path == home.join(name))
+                    .map(|(_, text)| text.to_string())
+            }
+        };
+        assert_eq!(
+            configured_roots(
+                home,
+                files(&[("config.toml", "[install]\nroot = \"/opt/tools\"\n")])
+            ),
+            vec![PathBuf::from("/opt/tools")]
+        );
+        // Cargo reads the older `config` when both exist; both roots are kept.
+        assert_eq!(
+            configured_roots(
+                home,
+                files(&[
+                    ("config.toml", "[install]\nroot = \"/opt/tools\"\n"),
+                    ("config", "[install]\nroot = \"/opt/old\"\n"),
+                ])
+            ),
+            vec![PathBuf::from("/opt/old"), PathBuf::from("/opt/tools")]
+        );
+        // A config naming no root, or none at all, configures nothing.
+        assert_eq!(
+            configured_roots(home, files(&[("config.toml", "[build]\njobs = 2\n")])),
+            Vec::<PathBuf>::new()
+        );
+        assert_eq!(configured_roots(home, files(&[])), Vec::<PathBuf>::new());
+    }
+
+    #[test]
+    fn a_default_roots_copy_reached_only_through_an_alias_is_the_installs() {
+        // PATH holds only `tool`, a symlink to the `tool-cli` the install put
+        // in its root; the name `tool-cli` is on no PATH directory.
+        let fs = FakeFs {
+            links: vec![("/home/u/bin/tool", "/home/u/.cargo/bin/tool-cli")],
+            files: vec![
+                ("/home/u/.cargo/bin/tool-cli", String::new()),
+                (
+                    "/home/u/.cargo/.crates.toml",
+                    record(&format!("demo 0.3.1 ({CRATES_IO})"), "tool-cli"),
+                ),
+            ],
+            shims: vec![],
+        };
+        let entry = CargoEntry {
+            bins: vec!["tool-cli".to_string()],
+            ..demo(Source::Registry)
+        };
+        assert_eq!(
+            fs.found_with_roots(&entry, &["/home/u/bin"], &["/home/u/.cargo"]),
+            vec![PathBuf::from("/home/u/.cargo/bin/tool-cli")]
+        );
+        // Negative control: a root that does not record it owns nothing.
+        let other = CargoEntry {
+            version: "0.3.0".to_string(),
+            ..entry
+        };
+        assert_eq!(
+            fs.found_with_roots(&other, &["/home/u/bin"], &["/home/u/.cargo"]),
+            Vec::<PathBuf>::new()
+        );
+    }
+
+    #[test]
+    fn a_configured_root_whose_bin_is_shared_owns_the_copy_in_it() {
+        // The shared directory alone is on PATH, and neither it nor the copy
+        // leads back to the configured root: only the root itself does.
+        let fs = FakeFs {
+            links: vec![("/opt/tools/bin", "/srv/shared")],
+            files: vec![
+                ("/srv/shared/demo", String::new()),
+                (
+                    "/opt/tools/.crates.toml",
+                    record(&format!("demo 0.3.1 ({CRATES_IO})"), "demo"),
+                ),
+            ],
+            shims: vec![],
+        };
+        let entry = demo(Source::Registry);
+        assert_eq!(
+            fs.found_with_roots(&entry, &["/srv/shared"], &["/opt/tools"]),
+            vec![PathBuf::from("/srv/shared/demo")]
+        );
+        // Negative control: without the configured root it is no one's.
+        assert_eq!(
+            fs.found_with_roots(&entry, &["/srv/shared"], &["/home/u/.cargo"]),
+            Vec::<PathBuf>::new()
+        );
+    }
+
+    #[test]
+    fn a_link_into_a_root_whose_bin_is_a_symlink_is_still_that_roots() {
+        let fs = FakeFs {
+            links: vec![
+                ("/home/u/.cargo/bin", "/home/u/.local/bin"),
+                // Only the hop names the root: the file resolves into the
+                // shared directory, which has no record.
+                ("/usr/local/bin/demo", "/home/u/.cargo/bin/demo"),
+                ("/home/u/rel/demo", "../.cargo/bin/demo"),
+            ],
+            files: vec![
+                ("/home/u/.local/bin/demo", String::new()),
+                (
+                    "/home/u/.cargo/.crates.toml",
+                    record(&format!("demo 0.3.1 ({CRATES_IO})"), "demo"),
+                ),
+            ],
+            shims: vec![],
+        };
+        let entry = demo(Source::Registry);
+        let real = vec![PathBuf::from("/home/u/.local/bin/demo")];
+        assert_eq!(fs.found(&entry, &["/usr/local/bin"]), real);
+        assert_eq!(fs.found(&entry, &["/home/u/rel"]), real);
+    }
+
+    #[test]
+    fn the_target_of_a_mise_shim_is_checked_not_the_shim() {
+        let fs = FakeFs {
+            links: vec![("/home/u/mise/shims/demo", "/opt/mise/bin/mise")],
+            files: vec![
+                ("/opt/mise/bin/mise", String::new()),
+                // mise's own root would record nothing of this package.
+                ("/home/u/.cargo/bin/demo", String::new()),
+                (
+                    "/home/u/.cargo/.crates.toml",
+                    record(&format!("demo 0.3.1 ({CRATES_IO})"), "demo"),
+                ),
+            ],
+            shims: vec![("/opt/mise/bin/mise", "/home/u/.cargo/bin/demo")],
+        };
+        assert_eq!(
+            fs.found(&demo(Source::Registry), &["/home/u/mise/shims"]),
+            vec![PathBuf::from("/home/u/.cargo/bin/demo")]
+        );
+        // Negative control: a shim that hands off to nothing is no one's.
+        let idle = FakeFs {
+            shims: vec![],
+            ..fs
+        };
+        assert_eq!(
+            idle.found(&demo(Source::Registry), &["/home/u/mise/shims"]),
+            Vec::<PathBuf>::new()
+        );
+    }
+
+    #[test]
+    fn a_crates_toml_records_an_install_by_name_version_source_and_executable() {
+        let text = "[v1]\n\"demo 0.3.1 (path+file:///src/demo)\" = [\"demo\", \"democtl\"]\n";
+        let at = |name: &str, version: &str, dir: &str| CargoEntry {
+            name: name.to_string(),
+            version: version.to_string(),
+            source: Source::Path(PathBuf::from(dir)),
+            bins: Vec::new(),
+        };
+        assert!(crates_toml_records(
+            text,
+            &at("demo", "0.3.1", "/src/demo"),
+            "democtl"
+        ));
+        assert!(!crates_toml_records(
+            text,
+            &at("demo", "0.3.10", "/src/demo"),
+            "demo"
+        ));
+        assert!(!crates_toml_records(
+            text,
+            &at("dem", "0.3.1", "/src/demo"),
+            "demo"
+        ));
+        assert!(!crates_toml_records(
+            text,
+            &at("demo", "0.3.1", "/src/demo"),
+            "demo-cli"
+        ));
+        assert!(!crates_toml_records(
+            text,
+            &at("demo", "0.3.1", "/src/other"),
+            "demo"
+        ));
+        assert!(!crates_toml_records(
+            "not toml [",
+            &at("demo", "0.3.1", "/src/demo"),
+            "demo"
+        ));
+        assert!(!crates_toml_records(
+            "[v2]\n",
+            &at("demo", "0.3.1", "/src/demo"),
+            "demo"
+        ));
+    }
+
+    #[test]
+    fn source_ids_match_the_source_the_install_list_prints() {
+        let git =
+            "git+https://github.com/u/demo?branch=main#9e3bc12fbfaadc3fd39214cf11d09829937f85b1";
+        let foreign = |s: &str| Source::Foreign(s.to_string());
+        assert!(same_source(CRATES_IO, &Source::Registry));
+        assert!(same_source(
+            "sparse+https://index.crates.io/",
+            &Source::Registry
+        ));
+        assert!(!same_source(git, &Source::Registry));
+        assert!(!same_source(
+            "registry+https://my.example/index",
+            &Source::Registry
+        ));
+        assert!(same_source(
+            git,
+            &foreign("https://github.com/u/demo?branch=main#9e3bc12f")
+        ));
+        assert!(!same_source(
+            git,
+            &foreign("https://github.com/u/demo#9e3bc12f")
+        ));
+        assert!(!same_source(
+            git,
+            &foreign("https://github.com/u/demo?branch=main#")
+        ));
+        // An alternate registry is printed by its index URL, a sparse one
+        // with its prefix, as `cargo install --list` prints them.
+        let alt = foreign("registry `https://my.example/index`");
+        assert!(same_source("registry+https://my.example/index", &alt));
+        assert!(!same_source("registry+https://other.example/index", &alt));
+        assert!(!same_source("sparse+https://my.example/index", &alt));
+        assert!(!same_source(CRATES_IO, &alt));
+        let sparse = foreign("registry `sparse+https://alt.example/api/`");
+        assert!(same_source("sparse+https://alt.example/api/", &sparse));
+        assert!(!same_source("registry+https://alt.example/api/", &sparse));
+        // A registry printed by name names no index, so no record is its.
+        assert!(!same_source(
+            "registry+https://my.example/index",
+            &foreign("registry `mine`")
+        ));
+        assert!(!same_source(CRATES_IO, &foreign("registry `mine`")));
+        // A git install, printed with its commit, is not a registry's.
+        assert!(!same_source(
+            "registry+https://my.example/index",
+            &foreign("https://github.com/u/demo#9e3bc12f")
+        ));
+        assert!(!same_source(
+            "path+file:///src/demo",
+            &foreign("registry `file:///src/demo`")
+        ));
+        // A rooted path without a drive is local only where paths have no drives.
+        #[cfg(unix)]
+        assert!(same_source(
+            "path+file:///a%20b/c",
+            &Source::Path(PathBuf::from("/a b/c"))
+        ));
+        assert!(!same_source(
+            "path+file:///a%2",
+            &Source::Path(PathBuf::from("/a%2"))
+        ));
+    }
+
+    #[test]
+    fn a_path_source_is_read_as_this_systems_directory() {
+        assert!(is_absolute_dir("/src/demo", false));
+        assert!(!is_absolute_dir(r"C:\src\demo", false));
+        assert!(is_absolute_dir(r"C:\src\demo", true));
+        assert!(is_absolute_dir("c:/src/demo", true));
+        assert!(is_absolute_dir(r"\\server\share\demo", true));
+        assert!(!is_absolute_dir(
+            "registry `https://my.example/index`",
+            true
+        ));
+        assert!(!is_absolute_dir("https://github.com/u/demo#9e3bc12f", true));
+        assert!(!is_absolute_dir("C:", true));
+
+        assert_eq!(file_url_path("/a%20b/c", false).as_deref(), Some("/a b/c"));
+        assert_eq!(file_url_path("server/share", false), None);
+        assert_eq!(
+            file_url_path("/C:/Users/u/my%20demo", true).as_deref(),
+            Some(r"C:\Users\u\my demo")
+        );
+        assert_eq!(file_url_path("/C:", true).as_deref(), Some("C:"));
+        assert_eq!(
+            file_url_path("server/share/demo", true).as_deref(),
+            Some(r"\\server\share\demo")
+        );
+        assert_eq!(file_url_path("/src/demo", true), None);
+        assert_eq!(file_url_path("/C:x", true), None);
     }
 
     #[test]

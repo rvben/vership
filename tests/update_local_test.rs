@@ -596,6 +596,152 @@ fn the_binary_on_path_is_reported_with_the_copies_behind_it() {
     assert_eq!(shadowed[0]["source_unverified"], false, "{binary}");
 }
 
+/// Cargo resolves a relative `install.root` containing a slash against the
+/// parent of the config file's directory, so `<w>/home/config.toml` with
+/// `roots/tools` installs into `<w>/roots/tools`. The copy there is cargo's
+/// because that root's install record lists it, whatever the setting says.
+#[test]
+fn a_copy_in_an_install_root_set_by_relative_config_is_cargos() {
+    let root = project("vership-e2e-demo", "0.2.0");
+    let world = TempDir::new().unwrap();
+    let home = world.path().join("home");
+    let install_root = world.path().join("roots").join("tools");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(install_root.join("bin")).unwrap();
+    fs::write(
+        home.join("config.toml"),
+        "[install]\nroot = \"roots/tools\"\n",
+    )
+    .unwrap();
+    fs::write(
+        install_root.join(".crates.toml"),
+        format!(
+            "[v1]\n{}\n",
+            path_entry("vership-e2e-demo", "0.2.0", root.path(), "vership-e2e-demo")
+        ),
+    )
+    .unwrap();
+    let bin_dir = install_root.join("bin");
+    let winner = write_executable(&bin_dir, "vership-e2e-demo");
+
+    let output = AssertCommand::cargo_bin("vership")
+        .unwrap()
+        .current_dir(root.path())
+        .env("CARGO_HOME", &home)
+        .env_remove("CARGO_INSTALL_ROOT")
+        .env("PATH", path_with(&[&bin_dir]))
+        .args(["update-local", "--managers", "cargo", "-o", "json"])
+        .output()
+        .expect("vership runs");
+
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let doc = json(&output);
+    let installs = doc["installs"].as_array().unwrap();
+    assert_eq!(
+        installs.len(),
+        1,
+        "cargo must read the configured root: {doc}"
+    );
+    let binary = &doc["binaries"].as_array().unwrap()[0];
+    assert_eq!(
+        fs::canonicalize(binary["path"].as_str().unwrap()).unwrap(),
+        fs::canonicalize(&winner).unwrap()
+    );
+    assert_eq!(binary["manager"], "cargo", "{binary}");
+    assert_eq!(binary["version"], "0.2.0", "{binary}");
+}
+
+/// A root named by cargo's configuration whose `bin` is a symlink to a shared
+/// directory: only that directory is on `PATH`, so nothing on the way to the
+/// copy leads back to the root, and the configuration is what does.
+#[cfg(unix)]
+#[test]
+fn a_copy_in_the_shared_bin_of_a_configured_root_is_cargos() {
+    let root = project("vership-e2e-demo", "0.2.0");
+    let home = TempDir::new().unwrap();
+    let tools = TempDir::new().unwrap();
+    let shared = TempDir::new().unwrap();
+    fs::write(
+        home.path().join("config.toml"),
+        format!("[install]\nroot = \"{}\"\n", tools.path().display()),
+    )
+    .unwrap();
+    fs::write(
+        tools.path().join(".crates.toml"),
+        format!(
+            "[v1]\n{}\n",
+            registry_entry("vership-e2e-demo", "0.2.0", "vership-e2e-demo")
+        ),
+    )
+    .unwrap();
+    std::os::unix::fs::symlink(shared.path(), tools.path().join("bin")).unwrap();
+    write_executable(shared.path(), "vership-e2e-demo");
+
+    let output = AssertCommand::cargo_bin("vership")
+        .unwrap()
+        .current_dir(root.path())
+        .env("CARGO_HOME", home.path())
+        .env_remove("CARGO_INSTALL_ROOT")
+        .env("PATH", path_with(&[shared.path()]))
+        .args(["update-local", "--managers", "cargo", "-o", "json"])
+        .output()
+        .expect("vership runs");
+
+    let doc = json(&output);
+    assert_eq!(doc["installs"][0]["action"], "already-current", "{doc}");
+    let binary = &doc["binaries"].as_array().unwrap()[0];
+    assert_eq!(binary["manager"], "cargo", "{binary}");
+    assert_eq!(binary["version"], "0.2.0", "{binary}");
+    assert_eq!(output.status.code(), Some(0), "{doc}");
+}
+
+/// Cargo records an install under its root even when `<root>/bin` is a
+/// symlink to a directory shared with other tools, which has no record.
+#[cfg(unix)]
+#[test]
+fn a_copy_in_a_symlinked_cargo_bin_directory_is_cargos() {
+    let root = project("vership-e2e-demo", "0.2.0");
+    let home = TempDir::new().unwrap();
+    let shared = TempDir::new().unwrap();
+    fs::write(
+        home.path().join(".crates.toml"),
+        format!(
+            "[v1]\n{}\n",
+            path_entry("vership-e2e-demo", "0.2.0", root.path(), "vership-e2e-demo")
+        ),
+    )
+    .unwrap();
+    std::os::unix::fs::symlink(shared.path(), home.path().join("bin")).unwrap();
+    let bin_dir = home.path().join("bin");
+    write_executable(&bin_dir, "vership-e2e-demo");
+
+    let output = AssertCommand::cargo_bin("vership")
+        .unwrap()
+        .current_dir(root.path())
+        .env("CARGO_HOME", home.path())
+        .env_remove("CARGO_INSTALL_ROOT")
+        .env("PATH", path_with(&[&bin_dir]))
+        .args(["update-local", "--managers", "cargo", "-o", "json"])
+        .output()
+        .expect("vership runs");
+
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let doc = json(&output);
+    let binary = &doc["binaries"].as_array().unwrap()[0];
+    assert_eq!(binary["manager"], "cargo", "{binary}");
+    assert_eq!(binary["version"], "0.2.0", "{binary}");
+}
+
 #[test]
 fn a_path_install_winning_path_at_the_target_version_is_not_marked_ok() {
     // The install line says the source is unverified; the binary line must
