@@ -1069,6 +1069,67 @@ fn ghcr_sends_basic_auth_when_credential_present() {
 }
 
 #[test]
+fn ghcr_anonymous_refusal_is_denied_not_retryable() {
+    // A private package refuses the anonymous token request. Waiting cannot
+    // change that, so it must not look like a transient check error.
+    let server = MockServer::start();
+    server.mock(|when, then| {
+        when.method(GET).path("/token");
+        then.status(401);
+    });
+    let result = checkers::ghcr(&agent(), &server.base_url(), "rvben/myapp", "1.2.3", None);
+    match result {
+        CheckResult::Denied(detail) => {
+            assert!(detail.contains("HTTP 401"), "{detail}");
+            assert!(detail.contains("GH_TOKEN"), "{detail}");
+        }
+        other => panic!("expected Denied, got {other:?}"),
+    }
+}
+
+#[test]
+fn ghcr_manifest_forbidden_with_credential_is_denied() {
+    // A token without read:packages gets a pull token but no manifest.
+    let server = MockServer::start();
+    server.mock(|when, then| {
+        when.method(GET).path("/token");
+        then.status(200)
+            .json_body(serde_json::json!({"token": "scoped-token"}));
+    });
+    server.mock(|when, then| {
+        when.method(GET)
+            .path_matches(regex::Regex::new("/v2/rvben/myapp/manifests/.*").unwrap());
+        then.status(403);
+    });
+    let cred = ("ghuser".to_string(), "ghtoken".to_string());
+    let result = checkers::ghcr(
+        &agent(),
+        &server.base_url(),
+        "rvben/myapp",
+        "1.2.3",
+        Some(&cred),
+    );
+    match result {
+        CheckResult::Denied(detail) => {
+            assert!(detail.contains("HTTP 403"), "{detail}");
+            assert!(detail.contains("read:packages"), "{detail}");
+        }
+        other => panic!("expected Denied, got {other:?}"),
+    }
+}
+
+#[test]
+fn ghcr_server_error_stays_retryable() {
+    let server = MockServer::start();
+    server.mock(|when, then| {
+        when.method(GET).path("/token");
+        then.status(503);
+    });
+    let result = checkers::ghcr(&agent(), &server.base_url(), "rvben/myapp", "1.2.3", None);
+    assert!(matches!(result, CheckResult::Error(_)), "{result:?}");
+}
+
+#[test]
 fn release_with_assets_is_found() {
     let body = serde_json::json!({"name": "v1.2.3", "assets": [{"name": "x.tar.gz"}]});
     assert_eq!(

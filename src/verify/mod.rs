@@ -177,7 +177,28 @@ pub(crate) fn run_in(
     });
 
     report::render(&version, &reports, output);
+    outcome(&version, &reports)
+}
 
+/// The command's result for a set of reports. A target that refused access
+/// cannot pass however long the caller waits, so it is a plain error rather
+/// than the retryable `unpublished` outcome, even when other targets are
+/// still missing the version.
+fn outcome(version: &str, reports: &[TargetReport]) -> Result<()> {
+    let denied: Vec<String> = reports
+        .iter()
+        .filter(|r| !r.ok && !r.retryable)
+        .map(|r| match &r.detail {
+            Some(detail) => format!("{} ({detail})", r.name),
+            None => r.name.clone(),
+        })
+        .collect();
+    if !denied.is_empty() {
+        return Err(Error::Other(format!(
+            "{version} cannot be verified on: {}",
+            denied.join(", ")
+        )));
+    }
     let failed: Vec<&str> = reports
         .iter()
         .filter(|r| !r.ok)
@@ -285,8 +306,11 @@ pub enum CheckResult {
     FoundOld(String),
     /// The target has no trace of the package or version.
     NotFound,
-    /// The check itself could not complete (network, auth).
+    /// The check itself could not complete (network, server error). Retryable.
     Error(String),
+    /// The registry refused access (HTTP 401/403), so the version cannot be
+    /// seen until the credential changes. Retrying does not help.
+    Denied(String),
 }
 
 /// One row of the verification report.
@@ -296,6 +320,8 @@ pub struct TargetReport {
     pub ok: bool,
     pub found: Option<String>,
     pub detail: Option<String>,
+    /// False when waiting cannot make this target pass (access was refused).
+    pub retryable: bool,
 }
 
 impl TargetReport {
@@ -306,24 +332,35 @@ impl TargetReport {
                 ok: true,
                 found: Some(v),
                 detail: None,
+                retryable: false,
             },
             CheckResult::FoundOld(v) => TargetReport {
                 name: name.to_string(),
                 ok: false,
                 found: Some(v.clone()),
                 detail: Some(format!("found {v} instead")),
+                retryable: true,
             },
             CheckResult::NotFound => TargetReport {
                 name: name.to_string(),
                 ok: false,
                 found: None,
                 detail: Some("not found".to_string()),
+                retryable: true,
             },
             CheckResult::Error(e) => TargetReport {
                 name: name.to_string(),
                 ok: false,
                 found: None,
                 detail: Some(format!("check error: {e}")),
+                retryable: true,
+            },
+            CheckResult::Denied(e) => TargetReport {
+                name: name.to_string(),
+                ok: false,
+                found: None,
+                detail: Some(format!("access denied: {e}")),
+                retryable: false,
             },
         }
     }
@@ -347,6 +384,56 @@ mod tests {
 
     fn error<T: std::fmt::Debug>(result: Result<T>) -> String {
         result.unwrap_err().to_string()
+    }
+
+    fn reports(results: Vec<(&str, CheckResult)>) -> Vec<TargetReport> {
+        results
+            .into_iter()
+            .map(|(name, result)| TargetReport::from_result(name, result))
+            .collect()
+    }
+
+    #[test]
+    fn a_refused_target_is_not_retryable_even_beside_a_missing_one() {
+        let err = outcome(
+            "1.2.3",
+            &reports(vec![
+                ("crates", CheckResult::NotFound),
+                ("ghcr", CheckResult::Denied("HTTP 401".to_string())),
+            ]),
+        )
+        .unwrap_err();
+        assert_eq!(err.exit_code(), crate::error::exit_codes::GENERAL_ERROR);
+        let message = err.to_string();
+        assert!(
+            message.contains("cannot be verified on: ghcr (access denied: HTTP 401)"),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn missing_and_transiently_failing_targets_stay_retryable() {
+        let err = outcome(
+            "1.2.3",
+            &reports(vec![
+                ("crates", CheckResult::NotFound),
+                ("pypi", CheckResult::Error("HTTP 503".to_string())),
+                ("tag", CheckResult::Found("v1.2.3".to_string())),
+            ]),
+        )
+        .unwrap_err();
+        assert_eq!(err.exit_code(), crate::error::exit_codes::UNPUBLISHED);
+        assert_eq!(
+            err.to_string(),
+            "Unpublished: 1.2.3 missing on: crates, pypi"
+        );
+        assert!(
+            outcome(
+                "1.2.3",
+                &reports(vec![("tag", CheckResult::Found("v1.2.3".to_string()))])
+            )
+            .is_ok()
+        );
     }
 
     #[test]

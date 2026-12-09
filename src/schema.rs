@@ -261,7 +261,7 @@ pub fn generate(_cmd: &clap::Command) -> Value {
             },
             {
                 "name": "verify",
-                "description": "Verify a released version is live on all publish targets (git tag, GitHub release, crates.io, PyPI, npm, Homebrew tap, ghcr). Exit 0 when all targets pass; outcome 'unpublished' (exit 8, retryable) otherwise. Compose with tarry for waiting: tarry cmd -- vership verify.",
+                "description": "Verify a released version is live on all publish targets (git tag, GitHub release, crates.io, PyPI, npm, Homebrew tap, ghcr). Exit 0 when all targets pass. Exit 1 when a target refuses access (HTTP 401/403, e.g. a private ghcr package without a token that can read packages), since waiting cannot make it pass. Outcome 'unpublished' (exit 8, retryable) when targets are missing the version or a check failed transiently. Compose with tarry for waiting: tarry cmd -- vership verify.",
                 "effects": "read_only",
                 "mutating": false,
                 "cardinality": "bounded",
@@ -292,7 +292,7 @@ pub fn generate(_cmd: &clap::Command) -> Value {
                         "name": "targets",
                         "type": "array",
                         "items": {"type": "object"},
-                        "description": "Per-target results: {name, ok, found, detail}"
+                        "description": "Per-target results: {name, ok, found, detail, retryable}; retryable is false for a target that refused access"
                     }
                 ]
             },

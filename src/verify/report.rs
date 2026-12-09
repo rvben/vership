@@ -14,6 +14,7 @@ pub fn render(version: &str, reports: &[TargetReport], output: &OutputConfig) {
                     "ok": r.ok,
                     "found": r.found,
                     "detail": r.detail,
+                    "retryable": r.retryable,
                 })
             })
             .collect();

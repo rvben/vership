@@ -176,6 +176,9 @@ pub fn ghcr(
             },
             Err(e) => return CheckResult::Error(format!("parse token: {e}")),
         },
+        Err(ureq::Error::Status(code @ (401 | 403), _)) => {
+            return CheckResult::Denied(ghcr_denied(code, cred.is_some()));
+        }
         Err(e) => return CheckResult::Error(format!("ghcr token: {e}")),
     };
 
@@ -196,6 +199,9 @@ pub fn ghcr(
         match response {
             Ok(_) => return CheckResult::Found(tag),
             Err(ureq::Error::Status(404, _)) => {}
+            Err(ureq::Error::Status(code @ (401 | 403), _)) => {
+                return CheckResult::Denied(ghcr_denied(code, cred.is_some()));
+            }
             Err(ureq::Error::Status(code, _)) => {
                 last = CheckResult::Error(format!("HTTP {code}"));
             }
@@ -203,6 +209,20 @@ pub fn ghcr(
         }
     }
     last
+}
+
+/// The detail for a ghcr refusal: a private package needs a credential that can
+/// read packages, and without one the check stays unanswerable.
+fn ghcr_denied(code: u16, had_credential: bool) -> String {
+    if had_credential {
+        format!(
+            "HTTP {code}; the credential cannot read this package (a GitHub token needs read:packages)"
+        )
+    } else {
+        format!(
+            "HTTP {code}; the package is private or absent, set GH_TOKEN to a token with read:packages"
+        )
+    }
 }
 
 /// Resolve a ghcr Basic-auth credential `(username, secret)`. Order: a

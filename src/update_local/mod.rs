@@ -652,6 +652,7 @@ impl Registries<'_> {
             }
             CheckResult::NotFound => Some(format!("{version} is not published yet")),
             CheckResult::Error(e) => Some(format!("registry check failed: {e}")),
+            CheckResult::Denied(e) => Some(format!("registry refused access: {e}")),
         }
     }
 }
