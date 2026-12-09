@@ -31,6 +31,10 @@ pub fn render(report: &Report<'_>, output: &OutputConfig) {
 }
 
 fn render_json(report: &Report<'_>) {
+    println!("{}", json_report(report));
+}
+
+fn json_report(report: &Report<'_>) -> serde_json::Value {
     let Report {
         version,
         ok,
@@ -65,11 +69,13 @@ fn render_json(report: &Report<'_>) {
                 "dispatches_to": winner.and_then(dispatches_to),
                 "manager": winner.and_then(|c| c.manager).map(|m| m.name()),
                 "version": winner.and_then(|c| c.version.clone()),
+                "source_unverified": winner.map(|c| c.source_unverified),
                 "shadowed": b.shadowed().iter().map(|c| json!({
                     "path": c.path.display().to_string(),
                     "dispatches_to": dispatches_to(c),
                     "manager": c.manager.map(|m| m.name()),
                     "version": c.version,
+                    "source_unverified": c.source_unverified,
                 })).collect::<Vec<_>>(),
             })
         })
@@ -86,18 +92,15 @@ fn render_json(report: &Report<'_>) {
             })
         })
         .collect();
-    println!(
-        "{}",
-        json!({
-            "version": version,
-            "ok": ok,
-            "changed": changed,
-            "dry_run": dry_run,
-            "installs": installs,
-            "binaries": binaries,
-            "considered": considered,
-        })
-    );
+    json!({
+        "version": version,
+        "ok": ok,
+        "changed": changed,
+        "dry_run": dry_run,
+        "installs": installs,
+        "binaries": binaries,
+        "considered": considered,
+    })
 }
 
 fn render_text(report: &Report<'_>) {
@@ -145,8 +148,11 @@ fn render_text(report: &Report<'_>) {
                 // the line is the starting state rather than the result, so it
                 // is reported without a verdict.
                 let deferred = outstanding.iter().any(|m| super::may_still_change(b, *m));
+                // A matching version from an install whose source is
+                // unverified confirms nothing, so it is not marked ok.
                 let mark = match (deferred, c.version.as_deref() == Some(version)) {
                     (true, _) => "wait",
+                    (false, true) if c.source_unverified => "warn",
                     (false, true) => "ok  ",
                     (false, false) => "FAIL",
                 };
@@ -220,9 +226,38 @@ fn describe_considered(considered: &[(Manager, Vec<String>)]) -> String {
 /// How a copy on `$PATH` is owned. An unmanaged copy carries no version,
 /// because nothing on this machine can tell us one without running it.
 fn describe(copy: &Copy) -> String {
-    match (copy.manager, &copy.version) {
+    let owner = match (copy.manager, &copy.version) {
         (Some(m), Some(v)) => format!("{} {v}", m.name()),
         (Some(m), None) => m.name().to_string(),
         (None, _) => "unmanaged".to_string(),
+    };
+    match copy.source_unverified {
+        true => format!("{owner}, source unverified"),
+        false => owner,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_name_found_nowhere_reports_no_source_status() {
+        let binaries = [BinaryReport {
+            name: "demo".to_string(),
+            copies: Vec::new(),
+        }];
+        let value = json_report(&Report {
+            version: "0.3.1",
+            ok: true,
+            dry_run: false,
+            installs: &[],
+            binaries: &binaries,
+            outstanding: &[],
+            considered: &[],
+        });
+        let binary = &value["binaries"][0];
+        assert!(binary["path"].is_null(), "{binary}");
+        assert!(binary["source_unverified"].is_null(), "{binary}");
     }
 }

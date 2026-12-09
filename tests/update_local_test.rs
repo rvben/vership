@@ -393,13 +393,19 @@ fn an_install_of_another_project_is_left_alone() {
     );
 }
 
+/// A `.crates.toml` entry for a `cargo install` from crates.io.
+fn registry_entry(crate_name: &str, version: &str, bin: &str) -> String {
+    format!(
+        "\"{crate_name} {version} (registry+https://github.com/rust-lang/crates.io-index)\" = [\"{bin}\"]"
+    )
+}
+
 #[test]
 fn an_install_already_at_the_target_version_needs_no_command() {
     let root = project("vership-e2e-demo", "0.2.0");
-    let home = cargo_home(&[path_entry(
+    let home = cargo_home(&[registry_entry(
         "vership-e2e-demo",
         "0.2.0",
-        root.path(),
         "vership-e2e-demo",
     )]);
 
@@ -425,12 +431,73 @@ fn an_install_already_at_the_target_version_needs_no_command() {
 }
 
 #[test]
-fn an_explicit_version_overrides_the_on_disk_one() {
+fn a_path_install_of_this_project_at_the_target_version_is_reported_with_its_rebuild() {
+    // The checkout carries the release's version before the release is cut,
+    // so the install's version does not say which source it was built from.
     let root = project("vership-e2e-demo", "0.2.0");
     let home = cargo_home(&[path_entry(
         "vership-e2e-demo",
-        "0.3.0",
+        "0.2.0",
         root.path(),
+        "vership-e2e-demo",
+    )]);
+
+    let output = update_local(
+        root.path(),
+        home.path(),
+        &["--managers", "cargo", "-o", "json"],
+    );
+
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let doc = json(&output);
+    let install = &doc["installs"].as_array().unwrap()[0];
+    assert_eq!(install["action"], "skipped");
+    let detail = install["detail"].as_str().unwrap_or("");
+    assert!(
+        detail.contains("may have been built from other source")
+            && detail.contains("; to rebuild it from the release, check out tag v0.2.0 with no local changes, then run `")
+            && detail.ends_with("`, adding any features or other options it was first installed with"),
+        "got {install}"
+    );
+    // Pasted into a shell, the command is exactly cargo's argv, wherever the
+    // temp directory lives.
+    let command = detail
+        .split_once("then run `")
+        .and_then(|(_, rest)| rest.rsplit_once("`, adding any features"))
+        .map(|(command, _)| command)
+        .expect("the command sits between the advice's fixed words");
+    let words = std::process::Command::new("sh")
+        .arg("-c")
+        .arg(format!(
+            "for a in {command}; do printf '%s\\n' \"$a\"; done"
+        ))
+        .output()
+        .unwrap();
+    assert!(words.status.success(), "{words:?}");
+    let root_arg = root.path().display().to_string();
+    assert_eq!(
+        String::from_utf8(words.stdout)
+            .unwrap()
+            .lines()
+            .collect::<Vec<_>>(),
+        ["cargo", "install", "--path", root_arg.as_str(), "--force"],
+        "rendered as {command}"
+    );
+    assert_eq!(install["commands"].as_array().unwrap().len(), 0);
+    assert_eq!(doc["changed"], false);
+}
+
+#[test]
+fn an_explicit_version_overrides_the_on_disk_one() {
+    let root = project("vership-e2e-demo", "0.2.0");
+    let home = cargo_home(&[registry_entry(
+        "vership-e2e-demo",
+        "0.3.0",
         "vership-e2e-demo",
     )]);
 
@@ -523,6 +590,61 @@ fn the_binary_on_path_is_reported_with_the_copies_behind_it() {
         "a copy no manager owns is reported as unmanaged, not attributed"
     );
     assert_eq!(shadowed[0]["version"], serde_json::Value::Null);
+    // The winner is this project's path install at the target version, whose
+    // version does not say which source it was built from.
+    assert_eq!(binary["source_unverified"], true, "{binary}");
+    assert_eq!(shadowed[0]["source_unverified"], false, "{binary}");
+}
+
+#[test]
+fn a_path_install_winning_path_at_the_target_version_is_not_marked_ok() {
+    // The install line says the source is unverified; the binary line must
+    // not then confirm the same copy as ok because its version matches.
+    let run = |entry: String| {
+        let root = project("vership-e2e-demo", "0.2.0");
+        let entry = entry.replace("{root}", &root.path().display().to_string());
+        let home = cargo_home(&[entry]);
+        let bin_dir = home.path().join("bin");
+        write_executable(&bin_dir, "vership-e2e-demo");
+        let output = AssertCommand::cargo_bin("vership")
+            .unwrap()
+            .current_dir(root.path())
+            .env("CARGO_HOME", home.path())
+            .env_remove("CARGO_INSTALL_ROOT")
+            .env("PATH", path_with(&[&bin_dir]))
+            .args(["update-local", "--managers", "cargo", "-o", "text"])
+            .output()
+            .expect("vership runs");
+        assert_eq!(output.status.code(), Some(0), "{output:?}");
+        String::from_utf8(output.stdout).unwrap()
+    };
+
+    let path =
+        run("\"vership-e2e-demo 0.2.0 (path+file://{root})\" = [\"vership-e2e-demo\"]".to_string());
+    let line = path
+        .lines()
+        .find(|l| l.contains("/bin/vership-e2e-demo"))
+        .unwrap_or_else(|| panic!("no binary line in:\n{path}"));
+    assert!(
+        line.trim_start().starts_with("warn ")
+            && line.ends_with("(cargo 0.2.0, source unverified)"),
+        "got {line:?} in:\n{path}"
+    );
+
+    // The control: a registry install at the same version is confirmed.
+    let registry = run(registry_entry(
+        "vership-e2e-demo",
+        "0.2.0",
+        "vership-e2e-demo",
+    ));
+    let line = registry
+        .lines()
+        .find(|l| l.contains("/bin/vership-e2e-demo"))
+        .unwrap_or_else(|| panic!("no binary line in:\n{registry}"));
+    assert!(
+        line.trim_start().starts_with("ok ") && line.ends_with("(cargo 0.2.0)"),
+        "got {line:?} in:\n{registry}"
+    );
 }
 
 #[test]
@@ -829,4 +951,40 @@ fn a_shadowed_copy_is_judged_as_soon_as_no_install_can_reach_it() {
         stdout.contains("FAIL vership-e2e-demo"),
         "a settled run judges what wins PATH: {stdout}"
     );
+}
+
+/// A rebuild from the checkout reaches the release's version whatever the
+/// checkout holds, so the copy it writes is reported as unverified too.
+#[cfg(unix)]
+#[test]
+fn a_copy_rebuilt_from_the_checkout_is_still_unverified() {
+    let root = workspace("vership-e2e-demo", "0.2.0");
+    let member = member_dir(root.path(), "vership-e2e-demo");
+    let home = cargo_home(&[path_entry(
+        "vership-e2e-demo",
+        "0.1.0",
+        &member,
+        "vership-e2e-demo",
+    )]);
+    let target = TempDir::new().unwrap();
+
+    let output = AssertCommand::cargo_bin("vership")
+        .unwrap()
+        .current_dir(root.path())
+        .env("CARGO_HOME", home.path())
+        .env("CARGO_TARGET_DIR", target.path())
+        .env_remove("CARGO_INSTALL_ROOT")
+        .env("PATH", path_with(&[&home.path().join("bin")]))
+        .args(["update-local", "--managers", "cargo", "-o", "json"])
+        .output()
+        .expect("vership runs");
+
+    let doc = json(&output);
+    assert_eq!(doc["installs"][0]["action"], "updated", "{doc}");
+    let binary = &doc["binaries"].as_array().unwrap()[0];
+    assert_eq!(binary["manager"], "cargo", "{binary}");
+    assert_eq!(binary["version"], "0.2.0", "{binary}");
+    assert_eq!(binary["source_unverified"], true, "{binary}");
+    // A warning, not a failure.
+    assert_eq!(output.status.code(), Some(0), "{doc}");
 }

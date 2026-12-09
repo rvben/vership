@@ -165,6 +165,8 @@ pub(crate) fn run_in(
     output: &OutputConfig,
 ) -> Result<()> {
     let version = crate::verify::resolve_version_in(ctx, version)?.to_string();
+    // The tag a rebuild of a path install must be built from.
+    let tag = format!("{}{version}", ctx.prefix);
     let selected = select_managers(only, skip)?;
     let Identity {
         homebrew,
@@ -184,10 +186,9 @@ pub(crate) fn run_in(
     let registries = Registries::live(&agent, homebrew.as_ref());
     let decisions: Vec<Decision> = installs
         .iter()
-        .map(|install| decide(&registries, &owned, install, &version))
+        .map(|install| decide(&registries, &owned, &tag, install, &version))
         .collect();
     let hold = hold(dry_run, &decisions);
-
     let mut reports: Vec<InstallReport> = Vec::new();
     let mut current: Vec<Install> = Vec::new();
     for (install, decision) in installs.iter().zip(decisions) {
@@ -207,6 +208,9 @@ pub(crate) fn run_in(
         pathscan::is_executable,
         |path| std::fs::canonicalize(path).ok(),
         pathscan::mise_shim_target,
+        // Judged after the installs: a rebuild from the checkout reaches the
+        // version too, from whatever the checkout holds.
+        |owner| source_unverified(owner, &version, &owned),
     );
 
     let verdict = verdict(&reports, &binaries, &version);
@@ -442,10 +446,11 @@ impl<'a> Registries<'a> {
 fn decide(
     registries: &Registries<'_>,
     owned: &[PathBuf],
+    tag: &str,
     install: &Install,
     version: &str,
 ) -> Decision {
-    let commands = match plan(install, version, owned) {
+    let commands = match plan(install, version, owned, tag) {
         Planned::AlreadyCurrent => return Decision::AlreadyCurrent,
         Planned::Skip(reason) => return Decision::Skip(reason),
         Planned::Install(commands) => commands,
@@ -664,16 +669,62 @@ pub(crate) enum Planned {
     Skip(String),
 }
 
+/// Whether `install` is a path install of this project.
+fn built_here(install: &Install, owned: &[PathBuf]) -> bool {
+    matches!(
+        &install.source,
+        Source::Path(path) if owned.iter().any(|dir| same_dir(path, dir))
+    )
+}
+
+/// Whether `install` reports `version` without that saying which source it
+/// was built from: the case [`plan`] reports and leaves alone, and what a
+/// rebuild by this run leaves, as the checkout it built from is not
+/// necessarily the release's tag.
+fn source_unverified(install: &Install, version: &str, owned: &[PathBuf]) -> bool {
+    install.version == version && built_here(install, owned)
+}
+
 /// Decide what to do with one install, without touching the network or running
 /// anything.
-pub(crate) fn plan(install: &Install, version: &str, owned: &[PathBuf]) -> Planned {
+///
+/// A registry version names one published build, so an install at the target
+/// version is current. A path install of this project at the target version
+/// is not known to be: the checkout carries the release's version before the
+/// release is cut, so the version it reports says nothing about which state of
+/// the source it was built from. It is reported with the command that rebuilds
+/// it, and left alone: how it was built (features, profile, target, install
+/// root) is cargo's configuration to resolve, and a rebuild that resolves it
+/// differently would replace a working binary with another one.
+///
+/// The rebuild command builds whatever the checkout holds, and neither its
+/// version nor its branch says that is the release, so the advice names the
+/// release's `tag` to build from.
+pub(crate) fn plan(install: &Install, version: &str, owned: &[PathBuf], tag: &str) -> Planned {
+    let ours = built_here(install, owned);
     if install.version == version {
-        return Planned::AlreadyCurrent;
+        if !ours {
+            return Planned::AlreadyCurrent;
+        }
+        let rebuild: Vec<String> = managers::install_commands(install, version)
+            .iter()
+            .map(|argv| {
+                argv.iter()
+                    .map(|arg| shell_quote(arg))
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            })
+            .collect();
+        return Planned::Skip(format!(
+            "reports {version}, which this project's checkout carries before the release \
+             is cut, so it may have been built from other source; to rebuild it from the \
+             release, check out tag {tag} with no local changes, then run `{}`, adding any \
+             features or other options it was first installed with",
+            rebuild.join(" && ")
+        ));
     }
     match &install.source {
-        Source::Path(path) if owned.iter().any(|dir| same_dir(path, dir)) => {
-            Planned::Install(managers::install_commands(install, version))
-        }
+        Source::Path(_) if ours => Planned::Install(managers::install_commands(install, version)),
         Source::Path(path) => Planned::Skip(format!(
             "installed from {}, not this project",
             path.display()
@@ -681,6 +732,16 @@ pub(crate) fn plan(install: &Install, version: &str, owned: &[PathBuf]) -> Plann
         Source::Foreign(source) => Planned::Skip(format!("installed from {source}")),
         Source::Registry => Planned::Install(managers::install_commands(install, version)),
     }
+}
+
+/// `arg` as one POSIX shell word: unchanged when it holds nothing a shell
+/// would interpret, else single-quoted.
+fn shell_quote(arg: &str) -> String {
+    let plain = |c: char| c.is_ascii_alphanumeric() || "@%+=:,./_-".contains(c);
+    if !arg.is_empty() && arg.chars().all(plain) {
+        return arg.to_string();
+    }
+    format!("'{}'", arg.replace('\'', r"'\''"))
 }
 
 /// Whether two paths name the same directory, resolving symlinks where both
@@ -759,6 +820,9 @@ fn verdict(reports: &[InstallReport], binaries: &[BinaryReport], version: &str) 
             continue;
         }
         if winner.version.as_deref() == Some(version) {
+            // A matching version from an install whose source is unverified
+            // is reported as such on the binary's line, and the install's own
+            // line says how to rebuild it; neither is a failure of this run.
             continue;
         }
         let name = &binary.name;
@@ -918,12 +982,12 @@ mod tests {
         // A path install from the root's directory belongs to the root.
         let from_root = install(Manager::Cargo, "0.2.0", Source::Path(cli.repo.clone()));
         assert!(matches!(
-            plan(&from_root, "0.3.0", &identity.owned),
+            plan(&from_root, "0.3.0", &identity.owned, "v0.3.0"),
             Planned::Skip(_)
         ));
         let from_cli = install(Manager::Cargo, "0.2.0", Source::Path(cli.root.clone()));
         assert!(matches!(
-            plan(&from_cli, "0.3.0", &identity.owned),
+            plan(&from_cli, "0.3.0", &identity.owned, "v0.3.0"),
             Planned::Install(_)
         ));
 
@@ -1164,17 +1228,116 @@ mod tests {
     fn an_install_already_at_the_target_runs_nothing() {
         let here = vec![PathBuf::from(".")];
         let current = install(Manager::Uv, "0.2.48", Source::Registry);
-        assert_eq!(plan(&current, "0.2.48", &here), Planned::AlreadyCurrent);
+        assert_eq!(
+            plan(&current, "0.2.48", &here, "v0.2.48"),
+            Planned::AlreadyCurrent
+        );
         // The negative control: one patch behind, and a command appears.
         let stale = install(Manager::Uv, "0.2.47", Source::Registry);
-        assert!(matches!(plan(&stale, "0.2.48", &here), Planned::Install(_)));
+        assert!(matches!(
+            plan(&stale, "0.2.48", &here, "v0.2.48"),
+            Planned::Install(_)
+        ));
+    }
+
+    #[test]
+    fn a_path_install_of_this_project_at_the_target_version_is_reported_not_trusted() {
+        // A checkout carries the release's version before the release is cut,
+        // so a path install at that version can hold any earlier state of the
+        // source. Taking it as current left a stale binary in place.
+        let here = std::env::current_dir().unwrap();
+        let ours = install(Manager::Cargo, "0.3.1", Source::Path(here.clone()));
+        let planned = plan(&ours, "0.3.1", std::slice::from_ref(&here), "v0.3.1");
+        let rebuild = format!(
+            "; to rebuild it from the release, check out tag v0.3.1 with no local changes, \
+             then run `cargo install --path {} --force`, adding any features or other \
+             options it was first installed with",
+            shell_quote(&here.display().to_string())
+        );
+        assert!(
+            matches!(&planned, Planned::Skip(reason)
+                if reason.starts_with("reports 0.3.1,") && reason.ends_with(&rebuild)),
+            "got {planned:?}"
+        );
+        // The negative controls: another project's path install and a registry
+        // install at the target version are current.
+        let other = install(Manager::Cargo, "0.3.1", Source::Path("/src/other".into()));
+        assert_eq!(
+            plan(&other, "0.3.1", std::slice::from_ref(&here), "v0.3.1"),
+            Planned::AlreadyCurrent
+        );
+        let registry = install(Manager::Cargo, "0.3.1", Source::Registry);
+        assert_eq!(
+            plan(&registry, "0.3.1", &[here], "v0.3.1"),
+            Planned::AlreadyCurrent
+        );
+    }
+
+    #[test]
+    fn the_rebuild_advice_names_the_release_tag_to_build_from() {
+        // Neither the checkout's version nor its branch says it holds the
+        // release, so the advice names the tag, with the project's prefix.
+        let here = std::env::current_dir().unwrap();
+        let ours = install(Manager::Cargo, "0.3.1", Source::Path(here.clone()));
+        for tag in ["v0.3.1", "cli-0.3.1"] {
+            let planned = plan(&ours, "0.3.1", std::slice::from_ref(&here), tag);
+            assert!(
+                matches!(&planned, Planned::Skip(reason) if reason.contains(&format!(
+                    "; to rebuild it from the release, check out tag {tag} with no local \
+                     changes, then run `cargo install --path "
+                ))),
+                "got {planned:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_rebuild_command_keeps_a_path_with_spaces_and_quotes_as_one_argument() {
+        let dir = PathBuf::from("/tmp/demo `checkout`/it's here");
+        let ours = install(Manager::Cargo, "0.3.1", Source::Path(dir.clone()));
+        let Planned::Skip(reason) = plan(&ours, "0.3.1", std::slice::from_ref(&dir), "v0.3.1")
+        else {
+            panic!("a path install of this project at the target is reported");
+        };
+        let command = reason
+            .split_once("then run `")
+            .and_then(|(_, rest)| rest.rsplit_once("`, adding any features"))
+            .map(|(command, _)| command)
+            .expect("the command sits between the advice's fixed words");
+        // Pasted into a shell, the words are exactly cargo's argv.
+        let out = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(format!(
+                "for a in {}; do printf '%s\\n' \"$a\"; done",
+                command
+            ))
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        assert_eq!(
+            String::from_utf8(out.stdout)
+                .unwrap()
+                .lines()
+                .collect::<Vec<_>>(),
+            [
+                "cargo",
+                "install",
+                "--path",
+                "/tmp/demo `checkout`/it's here",
+                "--force"
+            ],
+            "rendered as {command}"
+        );
+        // A plain path stays readable.
+        assert_eq!(shell_quote("/src/vership"), "/src/vership");
+        assert_eq!(shell_quote(""), "''");
     }
 
     #[test]
     fn a_path_install_of_this_project_is_rebuilt_from_it() {
         let here = std::env::current_dir().unwrap();
         let install = install(Manager::Cargo, "0.2.29", Source::Path(here.clone()));
-        let Planned::Install(commands) = plan(&install, "0.2.48", &[here]) else {
+        let Planned::Install(commands) = plan(&install, "0.2.48", &[here], "v0.2.48") else {
             panic!("a path install of this project must be refreshed");
         };
         assert_eq!(
@@ -1193,14 +1356,17 @@ mod tests {
 
         let install = install(Manager::Cargo, "0.4.41", Source::Path(member));
         assert!(
-            matches!(plan(&install, "0.4.42", &owned), Planned::Install(_)),
+            matches!(
+                plan(&install, "0.4.42", &owned, "v0.4.42"),
+                Planned::Install(_)
+            ),
             "a member's own install belongs to this project"
         );
         // The negative control, and the reason ownership is a member list
         // rather than a prefix test: a nested checkout sits under the root
         // without being part of this workspace.
         let nested = install_at(root.join("vendor/other"));
-        let planned = plan(&nested, "0.4.42", &owned);
+        let planned = plan(&nested, "0.4.42", &owned, "v0.4.42");
         assert!(
             matches!(&planned, Planned::Skip(reason) if reason.contains("vendor/other")),
             "got {planned:?}"
@@ -1241,7 +1407,7 @@ mod tests {
             "0.2.29",
             Source::Path(PathBuf::from("/somewhere/else")),
         );
-        let planned = plan(&install, "0.2.48", &[PathBuf::from("/here")]);
+        let planned = plan(&install, "0.2.48", &[PathBuf::from("/here")], "v0.2.48");
         assert!(
             matches!(&planned, Planned::Skip(reason) if reason.contains("/somewhere/else")),
             "got {planned:?}"
@@ -1256,7 +1422,7 @@ mod tests {
             Source::Foreign("https://github.com/other/rumdl#abc".to_string()),
         );
         assert!(matches!(
-            plan(&install, "0.2.48", &[PathBuf::from(".")]),
+            plan(&install, "0.2.48", &[PathBuf::from(".")], "v0.2.48"),
             Planned::Skip(_)
         ));
     }
@@ -1524,6 +1690,7 @@ mod tests {
                     dispatches_to: None,
                     manager,
                     version: version.map(str::to_string),
+                    source_unverified: false,
                 })
                 .collect(),
         }

@@ -17,6 +17,9 @@ pub struct Copy {
     /// The owning manager's reported version. Never guessed for an unmanaged
     /// copy, which is why it is optional rather than a placeholder.
     pub version: Option<String>,
+    /// The owning install reports the release's version without that saying
+    /// which source it was built from, so the version is not a confirmation.
+    pub source_unverified: bool,
 }
 
 impl Copy {
@@ -54,7 +57,8 @@ impl BinaryReport {
 /// deduplication and the attribution rules are testable without touching the
 /// real filesystem. `dispatch` answers, for a resolved file and the name it was
 /// reached under, which executable a shim of that name hands off to, and `None`
-/// for a file that is the program itself.
+/// for a file that is the program itself. `unverified` answers, for the install
+/// that owns a copy, whether its version leaves the copy's source unverified.
 pub(crate) fn scan(
     dirs: &[PathBuf],
     names: &[String],
@@ -62,6 +66,7 @@ pub(crate) fn scan(
     is_exec: impl Fn(&Path) -> bool,
     canonicalize: impl Fn(&Path) -> Option<PathBuf>,
     dispatch: impl Fn(&Path, &str) -> Option<PathBuf>,
+    unverified: impl Fn(&Install) -> bool,
 ) -> Vec<BinaryReport> {
     names
         .iter()
@@ -93,11 +98,13 @@ pub(crate) fn scan(
                 }
                 seen.push(real.clone());
                 let (manager, version) = attribution(&real, installs);
+                let source_unverified = attribute(&real, installs).is_some_and(&unverified);
                 copies.push(Copy {
                     path: candidate,
                     dispatches_to,
                     manager,
                     version,
+                    source_unverified,
                 });
             }
             BinaryReport {
@@ -287,6 +294,7 @@ mod tests {
                 )
             },
             |_, _| None,
+            |_| false,
         )
         .remove(0)
     }
@@ -365,6 +373,7 @@ mod tests {
             |_| true,
             |p| Some(p.to_path_buf()),
             |_, _| None,
+            |_| false,
         )
         .remove(0);
         assert_eq!(report.copies.len(), 1);
@@ -399,6 +408,7 @@ mod tests {
                     })
                 },
                 dispatch,
+                |_| false,
             )
             .remove(0)
         };
@@ -465,6 +475,7 @@ mod tests {
                 ))
             },
             |_, _| None,
+            |_| false,
         )
         .remove(0);
         assert_eq!(report.winner().unwrap().manager, Some(Manager::Npm));
@@ -508,6 +519,7 @@ mod tests {
             |_| false,
             |p| Some(p.to_path_buf()),
             |_, _| None,
+            |_| false,
         )
         .remove(0);
         assert!(report.copies.is_empty());
