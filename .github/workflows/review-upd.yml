@@ -21,7 +21,7 @@ concurrency:
 
 jobs:
   review:
-    uses: rvben/upd/.github/workflows/review-dependencies.yml@b1ac1c9ed830eec22e0b279f3bcb21a60adf8c56 # v0.18.7
+    uses: rvben/upd/.github/workflows/review-dependencies.yml@cad6d39f8fe0f705dbc33316a21db00b465cab4a # v0.18.13
     with:
       publisher-bot-id: 322216747
       allowed-paths: >-
