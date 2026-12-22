@@ -6,6 +6,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+## [0.5.37](https://github.com/rvben/vership/compare/v0.5.36...v0.5.37) - 2026-12-22
+
+### Added
+
+- **changelog**: credit outside contributors in generated entries ([86f8a8e](https://github.com/rvben/vership/commit/86f8a8e9e0ea581a5c4c09eb3323aa9fd3b029de))
+
 ## [0.5.36](https://github.com/rvben/vership/compare/v0.5.35...v0.5.36) - 2026-12-09
 
 ### Fixed
