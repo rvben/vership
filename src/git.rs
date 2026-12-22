@@ -1,7 +1,9 @@
+use std::collections::HashMap;
 use std::io::BufRead;
 use std::path::Path;
 use std::process::{Command, Stdio};
 
+use crate::credit::Person;
 use crate::error::{Error, Result};
 
 #[derive(Debug, Clone)]
@@ -262,6 +264,44 @@ pub(crate) fn changelog_commits_since_tag(root: &Path, tag: Option<&str>) -> Res
         return Err(Error::Git(format!("git log failed: {stderr}")));
     }
     Ok(commits)
+}
+
+/// The author and any co-authors of every commit since `tag`, by full hash.
+pub(crate) fn commit_people(
+    root: &Path,
+    tag: Option<&str>,
+) -> Result<HashMap<String, Vec<Person>>> {
+    let range = tag.map_or_else(|| "HEAD".to_string(), |tag| format!("{tag}..HEAD"));
+    let log = git_output(
+        root,
+        &[
+            "log",
+            &range,
+            "-z",
+            "--format=%H%x00%an%x00%ae%x00%(trailers:key=Co-authored-by,valueonly,unfold)",
+        ],
+    )?;
+    let fields: Vec<&str> = log.split('\0').collect();
+    Ok(fields
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|[hash, name, email, trailers]| {
+            let author = Person {
+                name: name.to_string(),
+                email: email.to_string(),
+            };
+            let people = std::iter::once(author)
+                .chain(trailers.lines().filter_map(Person::parse))
+                .collect();
+            (hash.trim().to_string(), people)
+        })
+        .collect())
+}
+
+/// A configuration value as git resolves it for this repository.
+pub(crate) fn config_value(root: &Path, key: &str) -> Result<Option<String>> {
+    Ok(git_output_optional(root, &["config", "--get", key])?.filter(|value| !value.is_empty()))
 }
 
 /// Full hashes of the commits since `tag` whose own change added at least one

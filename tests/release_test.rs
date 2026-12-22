@@ -1676,3 +1676,144 @@ fn resume_stages_configured_version_files() {
         "working tree must be clean after resume"
     );
 }
+
+fn commit_as(root: &Path, author: &str, message: &str) {
+    fs::write(root.join("source.txt"), message).unwrap();
+    git(root, &["add", "source.txt"]);
+    git(root, &["commit", "--author", author, "-m", message]);
+}
+
+fn run_vership(root: &Path, args: &[&str]) -> (String, String) {
+    let output = AssertCommand::cargo_bin("vership")
+        .unwrap()
+        .current_dir(root)
+        .args(args)
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    (
+        String::from_utf8(output.stdout).unwrap(),
+        String::from_utf8(output.stderr).unwrap(),
+    )
+}
+
+fn setup_contributions(root: &Path) {
+    setup_gradle_release(root, "# Changelog\n\n## [Unreleased]\n");
+    commit_as(
+        root,
+        "Ada <1+ada@users.noreply.github.com>",
+        "feat: add export\n\nBody.\n\nCo-authored-by: Cy <cy@users.noreply.github.com>\nCo-authored-by: Claude <noreply@example.com>",
+    );
+    commit_as(root, "Bob <bob@example.com>", "fix: handle empty input");
+}
+
+#[test]
+fn contributors_are_credited_in_the_preview_and_the_release() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    setup_contributions(root);
+    fs::write(
+        root.join("vership.toml"),
+        "[changelog]\ncontributors = true\n",
+    )
+    .unwrap();
+    git(root, &["add", "vership.toml"]);
+    git(root, &["commit", "-m", "chore: credit contributors"]);
+
+    let entry = "- add export by [@ada](https://github.com/ada) and [@cy](https://github.com/cy)\n";
+    let (preview, stderr) = run_vership(root, &["changelog"]);
+    assert!(preview.contains(entry), "got:\n{preview}");
+    assert!(preview.contains("- release fix\n"), "got:\n{preview}");
+    assert!(
+        stderr.contains("no GitHub login found for Bob"),
+        "got:\n{stderr}"
+    );
+    assert_eq!(stderr.matches("Warning").count(), 1, "got:\n{stderr}");
+
+    let (_, stderr) = run_vership(root, &["bump", "patch", "--skip-checks", "--no-push"]);
+    let released = fs::read_to_string(root.join("CHANGELOG.md")).unwrap();
+    assert!(released.contains(entry), "got:\n{released}");
+    assert!(
+        stderr.contains("no GitHub login found for Bob"),
+        "got:\n{stderr}"
+    );
+    assert!(!format!("{released}{stderr}").contains("bob@example.com"));
+}
+
+#[test]
+fn contributors_are_not_credited_by_default() {
+    let dir = TempDir::new().unwrap();
+    setup_contributions(dir.path());
+    let (preview, stderr) = run_vership(dir.path(), &["changelog"]);
+    assert!(preview.contains("- add export\n"), "got:\n{preview}");
+    assert!(!format!("{preview}{stderr}").contains("ada"));
+    assert!(!stderr.contains("Warning"), "got:\n{stderr}");
+}
+
+/// A contributor's own Unreleased note replaces the generated entry, so the
+/// credit that entry carried has to be asked for instead.
+#[test]
+fn a_curated_note_without_the_credit_is_reported() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    setup_gradle_release(root, "# Changelog\n\n## [Unreleased]\n");
+    let note = |text: &str| format!("# Changelog\n\n## [Unreleased]\n\n### Added\n\n- {text}\n");
+    fs::write(root.join("CHANGELOG.md"), note("export to CSV")).unwrap();
+    git(root, &["add", "CHANGELOG.md"]);
+    commit_as(
+        root,
+        "Ada <1+ada@users.noreply.github.com>",
+        "feat: add export",
+    );
+    fs::write(
+        root.join("vership.toml"),
+        "[changelog]\ncontributors = true\n",
+    )
+    .unwrap();
+
+    let (_, stderr) = run_vership(root, &["changelog"]);
+    assert!(stderr.contains("do not credit @ada"), "got:\n{stderr}");
+
+    fs::write(root.join("CHANGELOG.md"), note("export to CSV, by @ada")).unwrap();
+    let (_, stderr) = run_vership(root, &["changelog"]);
+    assert!(!stderr.contains("Warning"), "got:\n{stderr}");
+}
+
+/// Refreshing a prepared release credits the contributions that arrived after
+/// it and keeps the entries already written, without duplicating either.
+#[test]
+fn refreshing_a_prepared_release_credits_later_contributions() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    setup_contributions(root);
+    fs::write(
+        root.join("vership.toml"),
+        "[changelog]\ncontributors = true\n",
+    )
+    .unwrap();
+    git(root, &["add", "vership.toml"]);
+    git(root, &["commit", "-m", "chore: credit contributors"]);
+    run_vership(root, &["bump", "patch", "--skip-checks", "--prepare"]);
+    commit_as(
+        root,
+        "Dee <4+dee@users.noreply.github.com>",
+        "fix: handle tabs",
+    );
+
+    let (_, stderr) = run_vership(root, &["release", "--skip-checks", "--prepare"]);
+    assert!(!stderr.contains("Warning"), "got:\n{stderr}");
+    let refreshed = fs::read_to_string(root.join("CHANGELOG.md")).unwrap();
+    for entry in [
+        "- handle tabs by [@dee](https://github.com/dee)\n",
+        "- add export by [@ada](https://github.com/ada) and [@cy](https://github.com/cy)\n",
+    ] {
+        assert_eq!(refreshed.matches(entry).count(), 1, "got:\n{refreshed}");
+    }
+
+    run_vership(root, &["release", "--skip-checks", "--no-push"]);
+    assert_eq!(
+        fs::read_to_string(root.join("CHANGELOG.md")).unwrap(),
+        refreshed
+    );
+}

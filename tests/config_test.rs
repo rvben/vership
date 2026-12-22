@@ -139,6 +139,7 @@ fn config_show_includes_the_effective_untracked_policy_without_a_config_file() {
     let reparsed: toml::Value = toml::from_str(&text).expect("text output must be valid TOML");
     assert_eq!(reparsed["checks"]["allow_untracked"].as_bool(), Some(false));
     assert_eq!(reparsed["changelog"]["curated"].as_str(), Some("merge"));
+    assert_eq!(reparsed["changelog"]["contributors"].as_bool(), Some(false));
 
     let json = AssertCommand::cargo_bin("vership")
         .unwrap()
@@ -152,6 +153,7 @@ fn config_show_includes_the_effective_untracked_policy_without_a_config_file() {
     let json: serde_json::Value = serde_json::from_slice(&json).unwrap();
     assert_eq!(json["checks"]["allow_untracked"], false);
     assert_eq!(json["changelog"]["curated"], "merge");
+    assert_eq!(json["changelog"]["contributors"], false);
 }
 
 #[test]
@@ -256,4 +258,15 @@ fn verify_section_defaults_to_empty() {
     let config = Config::parse("").unwrap();
     assert!(config.verify.skip.is_empty());
     assert!(config.verify.tap.is_none());
+}
+
+#[test]
+fn contributors_reads_a_boolean_and_rejects_anything_else() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let path = dir.path().join("vership.toml");
+    assert!(!Config::load_contributors(&path).unwrap());
+    std::fs::write(&path, "[changelog]\ncontributors = true\n").unwrap();
+    assert!(Config::load_contributors(&path).unwrap());
+    Config::parse("[changelog]\ncontributors = \"yes\"\n")
+        .expect_err("a value that is not a boolean must not be ignored");
 }

@@ -169,6 +169,17 @@ fn format_other_entry(commit: &Commit, remote_url: Option<&str>) -> String {
     }
 }
 
+/// Whether a commit gets an entry of its own in a generated section.
+pub(crate) fn produces_entry(commit: &Commit, unconventional_mode: &str) -> bool {
+    if commit.message.starts_with("Merge ") {
+        return false;
+    }
+    match parse_conventional_commit(&commit.message) {
+        Some(cc) => cc.breaking || type_to_section(&cc.commit_type).is_some(),
+        None => unconventional_mode == "include",
+    }
+}
+
 /// The entries `generate_changelog_with_mode` would render for `commits`,
 /// byte for byte and in commit order, without their list markers. Commits
 /// that produce no entry (merges, excluded types, non-conventional subjects
@@ -181,13 +192,10 @@ pub fn generated_entries_for(
 ) -> Vec<String> {
     commits
         .iter()
-        .filter(|commit| !commit.message.starts_with("Merge "))
-        .filter_map(|commit| match parse_conventional_commit(&commit.message) {
-            Some(cc) => (cc.breaking || type_to_section(&cc.commit_type).is_some())
-                .then(|| format_entry(&cc, commit, remote_url)),
-            None => {
-                (unconventional_mode == "include").then(|| format_other_entry(commit, remote_url))
-            }
+        .filter(|commit| produces_entry(commit, unconventional_mode))
+        .map(|commit| match parse_conventional_commit(&commit.message) {
+            Some(cc) => format_entry(&cc, commit, remote_url),
+            None => format_other_entry(commit, remote_url),
         })
         .collect()
 }

@@ -248,6 +248,25 @@ listed. Version link-reference definitions at the bottom of the file
 (`[1.2.0]: https://...`) are removed during promotion, and every heading or
 reference that used one is rewritten to an inline link first.
 
+### Contributor credit
+
+Set `changelog.contributors = true` in `vership.toml` to name outside
+contributors in the generated entries:
+
+```markdown
+- **api**: add user endpoint by [@octocat](https://github.com/octocat) ([abc1234](https://github.com/you/repo/commit/abc1234))
+```
+
+Commit authors and `Co-authored-by` trailers count. The person preparing the
+release (matching git's `user.name` or `user.email`), the repository owner, bots
+and coding assistants are skipped.
+
+The login is read from the commit's GitHub noreply address, without a network
+request. For a contributor who commits with another address, and for one the
+release section does not name anywhere (a curated note can replace the credited
+entry), vership prints a warning with the commit so you can add the credit by
+hand. It never prints an email address.
+
 ## Version Files
 
 Projects often have version strings scattered across READMEs, docs, and companion packages. vership updates them all during the bump:
@@ -317,6 +336,7 @@ test_command = "npm test"     # Override default test command
 unconventional = "exclude"   # "exclude", "include", or "strict"
 curated = "merge"            # "merge" generated entries into curated Unreleased
                              # notes, or "replace" them with the notes
+contributors = false         # Credit outside contributors in generated entries
 ```
 
 `tag_prefix` names the tags vership creates and the ones it reads: only tags of the form `<tag_prefix><version>` count as releases of the project. `bump`, `release`, `status` and `changelog` work from them, and `verify` looks for the tag and the GitHub release under that name. Set it to `""` for a repository whose releases are tagged `1.2.3`, as Obsidian plugins must be.

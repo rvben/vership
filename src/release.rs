@@ -6,6 +6,7 @@ use crate::changelog::{self, ChangelogIntegration, CuratedPolicy};
 use crate::checks::{self, CheckOptions};
 use crate::cli::BumpLevel;
 use crate::config::Config;
+use crate::credit::{self, Credits, Maintainer};
 use crate::error::{Error, Result};
 use crate::git;
 use crate::hooks;
@@ -237,8 +238,8 @@ pub(crate) fn changelog_preview_for_in(ctx: &ReleaseContext, level: BumpLevel) -
         Some(tag) => ctx.latest_tag(Some(tag), true)?,
         None => ctx.latest_tag(None, true)?,
     };
-    let commits = ctx.commits(latest_tag.as_deref(), true)?;
     let remote_url = git::remote_url(&ctx.repo)?;
+    let (commits, credits) = credited_commits(ctx, latest_tag.as_deref(), remote_url.as_deref())?;
 
     let requested_plan = plan_bump(
         ctx,
@@ -301,9 +302,40 @@ pub(crate) fn changelog_preview_for_in(ctx: &ReleaseContext, level: BumpLevel) -
     }
     let changelog_section = changelog::extract_section(&update.content, &next_version.to_string())
         .unwrap_or(&generated);
+    report_missing_credit(&credits, changelog_section);
 
     println!("{changelog_section}");
     Ok(())
+}
+
+/// The commits since `tag` for changelog generation, each naming its outside
+/// contributors when `changelog.contributors` is on.
+fn credited_commits(
+    ctx: &ReleaseContext,
+    tag: Option<&str>,
+    remote_url: Option<&str>,
+) -> Result<(Vec<git::Commit>, Credits)> {
+    let commits = ctx.commits(tag, true)?;
+    if !Config::load_contributors(&ctx.config_path())? {
+        return Ok((commits, Credits::default()));
+    }
+    let maintainer = Maintainer {
+        name: git::config_value(&ctx.repo, "user.name")?,
+        email: git::config_value(&ctx.repo, "user.email")?,
+        owner: remote_url.and_then(credit::remote_owner),
+    };
+    Ok(credit::apply(
+        commits,
+        &git::commit_people(&ctx.repo, tag)?,
+        &maintainer,
+        &ctx.config.changelog.unconventional,
+    ))
+}
+
+fn report_missing_credit(credits: &Credits, section: &str) {
+    for warning in credits.warnings(section) {
+        output::print_step(&warning);
+    }
 }
 
 /// The generated entries already covered because their own commit added a
@@ -819,8 +851,9 @@ fn execute(
     };
 
     // Changelog
-    let commits = ctx.commits(plan.previous_tag.as_deref(), true)?;
     let remote_url = git::remote_url(&ctx.repo)?;
+    let (commits, credits) =
+        credited_commits(ctx, plan.previous_tag.as_deref(), remote_url.as_deref())?;
 
     let changelog_section = changelog::generate_for_tags(
         &commits,
@@ -864,18 +897,7 @@ fn execute(
 
     let entry_count = commits
         .iter()
-        .filter(|commit| {
-            if commit.message.starts_with("Merge ") {
-                return false;
-            }
-            match changelog::parse_conventional_commit(&commit.message) {
-                Some(cc) => {
-                    cc.breaking
-                        || matches!(cc.commit_type.as_str(), "feat" | "fix" | "perf" | "change")
-                }
-                None => config.changelog.unconventional == "include",
-            }
-        })
+        .filter(|commit| changelog::produces_entry(commit, &config.changelog.unconventional))
         .count();
     if changelog_already_written {
         output::print_step(&format!(
@@ -887,13 +909,15 @@ fn execute(
         output::print_step(&format!("Generated changelog ({entry_count} entries)"));
     }
 
+    // The section as it will actually land, so a promoted `[Unreleased]` block
+    // (curated content) previews correctly rather than the generated draft.
+    let preview = changelog::extract_section(&full_changelog, &plan.target.to_string())
+        .unwrap_or(&changelog_section);
+    report_missing_credit(&credits, preview);
+
     if opts.dry_run {
         eprintln!("\n--- Dry run: no changes made ---");
         eprintln!("\nChangelog preview:\n");
-        // Show the section as it will actually land, so a promoted `[Unreleased]`
-        // block (curated content) previews correctly rather than the generated draft.
-        let preview = changelog::extract_section(&full_changelog, &plan.target.to_string())
-            .unwrap_or(&changelog_section);
         eprintln!("{preview}");
         return Ok(());
     }
@@ -1232,8 +1256,8 @@ fn refresh_changelog(
     oid: &str,
     dry_run: bool,
 ) -> Result<Option<String>> {
-    let commits = ctx.commits(Some(oid), true)?;
     let remote = git::remote_url(&ctx.repo)?;
+    let (commits, credits) = credited_commits(ctx, Some(oid), remote.as_deref())?;
     let generated = changelog::generate_for_tags(
         &commits,
         &plan.target.to_string(),
@@ -1258,6 +1282,7 @@ fn refresh_changelog(
     .map_err(Error::CheckFailed)?;
     let refreshed = changelog::extract_section(&merged.content, &plan.target.to_string())
         .ok_or_else(|| Error::Other("refresh did not produce a release section".into()))?;
+    report_missing_credit(&credits, refreshed);
     if section == refreshed {
         return Ok(None);
     }
