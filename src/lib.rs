@@ -18,3 +18,4 @@ pub mod version;
 pub mod version_files;
 
 pub(crate) mod context;
+pub(crate) mod credit;

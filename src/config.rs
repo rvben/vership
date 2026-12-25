@@ -149,6 +149,24 @@ struct CuratedChangelog {
     curated: Option<String>,
 }
 
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct CreditConfig {
+    changelog: CreditChangelog,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct CreditChangelog {
+    contributors: bool,
+}
+
+fn parse_contributors(content: &str) -> Result<bool> {
+    toml::from_str::<CreditConfig>(content)
+        .map(|config| config.changelog.contributors)
+        .map_err(|e| Error::Config(format!("parse vership.toml: {e}")))
+}
+
 fn parse_curated_policy(content: &str) -> Result<CuratedPolicy> {
     let config: CuratedConfig =
         toml::from_str(content).map_err(|e| Error::Config(format!("parse vership.toml: {e}")))?;
@@ -172,6 +190,7 @@ impl Config {
         let _: SafetyConfig = toml::from_str(content)
             .map_err(|e| Error::Config(format!("parse vership.toml: {e}")))?;
         parse_curated_policy(content)?;
+        parse_contributors(content)?;
         match config.changelog.unconventional.as_str() {
             "exclude" | "include" | "strict" => Ok(config),
             value => Err(Error::Config(format!(
@@ -189,6 +208,17 @@ impl Config {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 Ok(CuratedPolicy::default())
             }
+            Err(error) => Err(Error::Io(error)),
+        }
+    }
+
+    /// Read whether generated entries credit outside contributors
+    /// (`changelog.contributors`), without expanding the stable public
+    /// `ChangelogConfig` shape. A missing file or key means no.
+    pub fn load_contributors(path: &Path) -> Result<bool> {
+        match std::fs::read_to_string(path) {
+            Ok(content) => parse_contributors(&content),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
             Err(error) => Err(Error::Io(error)),
         }
     }
@@ -239,6 +269,7 @@ pub(crate) fn show_in(
     let config = &ctx.config;
     let allow_untracked = Config::load_allow_untracked(path)?;
     let curated = Config::load_curated_policy(path)?;
+    let contributors = Config::load_contributors(path)?;
     if output.is_json() {
         let mut value = serde_json::to_value(config).map_err(|e| Error::Config(e.to_string()))?;
         let root = value
@@ -263,13 +294,15 @@ pub(crate) fn show_in(
                 "allow_untracked".to_string(),
                 serde_json::json!(allow_untracked),
             );
-        root.entry("changelog")
+        let changelog = root
+            .entry("changelog")
             .or_insert_with(|| serde_json::json!({}))
             .as_object_mut()
             .ok_or_else(|| {
                 Error::Config("serialized changelog config is not an object".to_string())
-            })?
-            .insert("curated".to_string(), serde_json::json!(curated.as_str()));
+            })?;
+        changelog.insert("curated".to_string(), serde_json::json!(curated.as_str()));
+        changelog.insert("contributors".to_string(), serde_json::json!(contributors));
         if let Some(targets) = &ctx.verify_targets {
             value["verify"]["targets"] = serde_json::json!(targets);
         }
@@ -311,14 +344,21 @@ pub(crate) fn show_in(
                 "allow_untracked".to_string(),
                 toml::Value::Boolean(allow_untracked),
             );
-        root.entry("changelog")
+        let changelog = root
+            .entry("changelog")
             .or_insert_with(|| toml::Value::Table(toml::map::Map::new()))
             .as_table_mut()
-            .ok_or_else(|| Error::Config("serialized changelog config is not a table".to_string()))?
-            .insert(
-                "curated".to_string(),
-                toml::Value::String(curated.as_str().to_string()),
-            );
+            .ok_or_else(|| {
+                Error::Config("serialized changelog config is not a table".to_string())
+            })?;
+        changelog.insert(
+            "curated".to_string(),
+            toml::Value::String(curated.as_str().to_string()),
+        );
+        changelog.insert(
+            "contributors".to_string(),
+            toml::Value::Boolean(contributors),
+        );
         if let Some(targets) = &ctx.verify_targets {
             value["verify"]["targets"] =
                 toml::Value::try_from(targets).map_err(|e| Error::Config(e.to_string()))?;
@@ -377,6 +417,7 @@ pub fn init() -> Result<()> {
 # exclude_types = []           # Additional commit types to exclude
 # curated = "merge"            # Curated [Unreleased] notes: "merge" adds the generated
 #                              # entries they do not cite; "replace" drops every generated entry
+# contributors = false         # Credit outside contributors in generated entries
 
 # [hooks]
 # pre-bump = ""
