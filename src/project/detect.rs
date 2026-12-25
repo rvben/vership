@@ -4,6 +4,7 @@ use crate::error::{Error, Result};
 
 use super::ProjectType;
 use super::ansible::AnsibleProject;
+use super::blood::{self, BloodProject};
 use super::go::GoProject;
 use super::gradle::GradleProject;
 use super::node::NodeProject;
@@ -52,7 +53,7 @@ fn is_private_package_json(package_json: &Path) -> bool {
 ///
 /// When `project_type_override` is provided it takes precedence over auto-detection.
 /// Accepted values: `"rust"`, `"rust-maturin"`, `"node"`, `"go"`, `"python"`,
-/// `"gradle"`, `"ansible-collection"` (alias `"ansible"`).
+/// `"gradle"`, `"ansible-collection"` (alias `"ansible"`), `"blood"`.
 pub fn detect(root: &Path, project_type_override: Option<&str>) -> Result<Box<dyn ProjectType>> {
     if let Some(override_type) = project_type_override {
         return match override_type {
@@ -63,8 +64,9 @@ pub fn detect(root: &Path, project_type_override: Option<&str>) -> Result<Box<dy
             "python" => Ok(Box::new(PythonProject::new())),
             "gradle" => Ok(Box::new(GradleProject::new())),
             "ansible-collection" | "ansible" => Ok(Box::new(AnsibleProject::new())),
+            "blood" => Ok(Box::new(BloodProject::new())),
             other => Err(Error::Config(format!(
-                "unknown project type '{other}': valid values are \"rust\", \"rust-maturin\", \"node\", \"go\", \"python\", \"gradle\", \"ansible-collection\""
+                "unknown project type '{other}': valid values are \"rust\", \"rust-maturin\", \"node\", \"go\", \"python\", \"gradle\", \"ansible-collection\", \"blood\""
             ))),
         };
     }
@@ -75,11 +77,20 @@ pub fn detect(root: &Path, project_type_override: Option<&str>) -> Result<Box<dy
         return Ok(Box::new(AnsibleProject::new()));
     }
 
+    // 1. package.blood or workspace.blood → Blood, when a package in it has a
+    //    version. Blood projects are commonly tested against a Rust peer, whose
+    //    Cargo.toml must not outrank the library's own version. Without a version
+    //    the Blood code is the companion, so another manifest goes first (step 9).
+    let blood = blood::has_manifest(root);
+    if blood && !blood::has_no_version(root) {
+        return Ok(Box::new(BloodProject::new()));
+    }
+
     let cargo_toml = root.join("Cargo.toml");
     let pyproject_toml = root.join("pyproject.toml");
     let package_json = root.join("package.json");
 
-    // 1. Cargo.toml + pyproject.toml with maturin → RustMaturin
+    // 2. Cargo.toml + pyproject.toml with maturin → RustMaturin
     if cargo_toml.exists() && pyproject_toml.exists() {
         let content = std::fs::read_to_string(&pyproject_toml)
             .map_err(|e| Error::Other(format!("read pyproject.toml: {e}")))?;
@@ -88,32 +99,32 @@ pub fn detect(root: &Path, project_type_override: Option<&str>) -> Result<Box<dy
         }
     }
 
-    // 2. Cargo.toml → Rust
+    // 3. Cargo.toml → Rust
     if cargo_toml.exists() {
         return Ok(Box::new(RustProject::new()));
     }
 
-    // 3. package.json → Node, unless it is private. A private manifest is
+    // 4. package.json → Node, unless it is private. A private manifest is
     //    tooling, not identity, so it must not outrank the go.mod or
     //    pyproject.toml carrying the version the repo actually releases. It is
-    //    still enough on its own (step 7): a private application is versioned in
+    //    still enough on its own (step 8): a private application is versioned in
     //    package.json like any other.
     if package_json.exists() && !is_private_package_json(&package_json) {
         return Ok(Box::new(NodeProject::new()));
     }
 
-    // 4. go.mod → Go
+    // 5. go.mod → Go
     let go_mod = root.join("go.mod");
     if go_mod.exists() {
         return Ok(Box::new(GoProject::new()));
     }
 
-    // 5. pyproject.toml → Python
+    // 6. pyproject.toml → Python
     if pyproject_toml.exists() {
         return Ok(Box::new(PythonProject::new()));
     }
 
-    // 6. Gradle build/settings script → Gradle
+    // 7. Gradle build/settings script → Gradle
     let gradle_markers = [
         "build.gradle.kts",
         "build.gradle",
@@ -124,14 +135,19 @@ pub fn detect(root: &Path, project_type_override: Option<&str>) -> Result<Box<dy
         return Ok(Box::new(GradleProject::new()));
     }
 
-    // 7. A private package.json, now that no other marker has claimed the repo.
+    // 8. A private package.json, now that no other marker has claimed the repo.
     //    A private Node application still carries its version here.
     if package_json.exists() {
         return Ok(Box::new(NodeProject::new()));
     }
 
+    // 9. A Blood project without a version, so that read_version says it needs one.
+    if blood {
+        return Ok(Box::new(BloodProject::new()));
+    }
+
     Err(Error::Other(
-        "No supported project type detected. Supported: Rust, Rust+Maturin, Node, Go, Python, Gradle, Ansible Collection."
+        "No supported project type detected. Supported: Rust, Rust+Maturin, Node, Go, Python, Gradle, Ansible Collection, Blood."
             .to_string(),
     ))
 }

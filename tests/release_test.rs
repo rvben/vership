@@ -1870,3 +1870,148 @@ fn refreshing_a_prepared_release_credits_later_contributions() {
         refreshed
     );
 }
+
+/// Stand up a committed Blood workspace of two libraries with one unreleased
+/// conventional commit, ready for a bump. `dep` goes into the first one's `deps`.
+fn setup_blood_workspace(root: &Path, dep: &str) {
+    init_repo(root);
+    for (path, content) in [
+        (
+            "workspace.blood",
+            "Workspace { members: [\"rtc\", \"openssl\"] }\n".to_string(),
+        ),
+        (
+            "rtc/package.blood",
+            format!(
+                "/// The library.\nPackage {{\n    name: \"rtc\"\n    version: \"0.1.0\"\n    deps: [{dep}]\n}}\n"
+            ),
+        ),
+        (
+            "openssl/package.blood",
+            "Package {\n    name: \"rtc.openssl\"\n    version: \"0.1.0\"\n}\n".to_string(),
+        ),
+    ] {
+        fs::create_dir_all(root.join(path).parent().unwrap()).unwrap();
+        fs::write(root.join(path), content).unwrap();
+        git(root, &["add", path]);
+    }
+    git(root, &["commit", "-m", "chore: initial"]);
+    git(root, &["tag", "-a", "v0.1.0", "-m", "v0.1.0"]);
+    fs::write(root.join("rtc/a.blood"), "namespace rtc\n").unwrap();
+    git(root, &["add", "rtc/a.blood"]);
+    git(root, &["commit", "-m", "feat: add a namespace"]);
+}
+
+/// A bump moves both libraries, and the tag holds both manifests at its version:
+/// others fetch either package by that tag.
+#[test]
+fn blood_bump_tags_every_versioned_member_at_the_new_version() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    setup_blood_workspace(root, "");
+
+    let output = AssertCommand::cargo_bin("vership")
+        .unwrap()
+        .current_dir(root)
+        .args(["status", "--output", "json"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(json["project_type"], "Blood");
+    assert_eq!(json["current_version"], "0.1.0");
+
+    AssertCommand::cargo_bin("vership")
+        .unwrap()
+        .current_dir(root)
+        .args(["bump", "patch", "--skip-checks", "--no-push"])
+        .assert()
+        .success();
+
+    for manifest in ["rtc/package.blood", "openssl/package.blood"] {
+        let tagged = Command::new("git")
+            .args(["show", &format!("v0.1.1:{manifest}")])
+            .current_dir(root)
+            .output()
+            .unwrap();
+        let tagged = String::from_utf8_lossy(&tagged.stdout).into_owned();
+        assert!(
+            tagged.contains("version: \"0.1.1\""),
+            "{manifest}: {tagged}"
+        );
+    }
+    let status = Command::new("git")
+        .args(["status", "--porcelain"])
+        .current_dir(root)
+        .output()
+        .unwrap();
+    assert!(status.stdout.is_empty(), "nothing is left uncommitted");
+}
+
+/// Run `vership bump patch` with a `blood` that records its arguments and fails on
+/// `failing`. Returns whether the bump succeeded, and the recorded commands.
+#[cfg(unix)]
+fn blood_bump_with_fake_compiler(root: &Path, failing: &str, args: &[&str]) -> (bool, Vec<String>) {
+    use std::os::unix::fs::PermissionsExt;
+
+    let bin = TempDir::new().unwrap();
+    let log = bin.path().join("log");
+    let blood = bin.path().join("blood");
+    fs::write(
+        &blood,
+        format!(
+            "#!/bin/sh\necho \"$*\" >> '{}'\n[ \"$*\" != '{failing}' ]\n",
+            log.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&blood, fs::Permissions::from_mode(0o755)).unwrap();
+    let mut path = vec![bin.path().to_path_buf()];
+    path.extend(std::env::split_paths(&std::env::var_os("PATH").unwrap()));
+
+    let output = AssertCommand::cargo_bin("vership")
+        .unwrap()
+        .current_dir(root)
+        .env("PATH", std::env::join_paths(path).unwrap())
+        .args(["bump", "patch", "--no-push"])
+        .args(args)
+        .output()
+        .unwrap();
+    let commands = fs::read_to_string(log).unwrap_or_default();
+    (
+        output.status.success(),
+        commands.lines().map(str::to_owned).collect(),
+    )
+}
+
+#[cfg(unix)]
+#[test]
+fn blood_checks_run_the_compiler_and_stop_at_a_failure() {
+    let external =
+        r#"Dep { name: "d", source: .Git { url: "https://example.com/d.git", tag: "v1.0.0" } }"#;
+    let official = r#"Dep { name: "csv", source: .Blood }"#;
+    let cases = [
+        ("", "", &[][..], true, vec!["check", "lint", "test"]),
+        ("", "check", &[], false, vec!["check"]),
+        ("", "lint", &[], false, vec!["check", "lint"]),
+        ("", "test", &[], false, vec!["check", "lint", "test"]),
+        ("", "", &["--skip-checks"], true, vec![]),
+        (external, "", &["--skip-checks"], true, vec!["pkg fetch"]),
+        (official, "", &["--skip-checks"], true, vec!["pkg fetch"]),
+        (external, "pkg fetch", &[], false, vec!["pkg fetch"]),
+    ];
+    std::thread::scope(|scope| {
+        for (dep, failing, args, succeeds, commands) in cases {
+            scope.spawn(move || {
+                let case = format!("failing: {failing:?}, args: {args:?}, dep: {dep}");
+                let dir = TempDir::new().unwrap();
+                setup_blood_workspace(dir.path(), dep);
+                let (succeeded, ran) = blood_bump_with_fake_compiler(dir.path(), failing, args);
+                assert_eq!(ran, commands, "{case}");
+                assert_eq!(succeeded, succeeds, "{case}");
+                assert_eq!(tag_exists(dir.path(), "v0.1.1"), succeeds, "{case}");
+            });
+        }
+    });
+}

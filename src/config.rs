@@ -408,7 +408,7 @@ pub fn init() -> Result<()> {
 # All settings below show their defaults. Uncomment to override.
 
 # [project]
-# type = "rust"        # Override auto-detection: "rust", "rust-maturin", "node", "go", "python", "gradle", "ansible-collection"
+# type = "rust"        # Override auto-detection: "rust", "rust-maturin", "node", "go", "python", "gradle", "ansible-collection", "blood"
 # branch = "main"      # Branch to release from
 # tag_prefix = "v"     # Release tags are <tag_prefix><version>; "" tags the bare version
 

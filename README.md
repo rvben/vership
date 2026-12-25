@@ -33,7 +33,7 @@ Most release tools require config files, plugins, or CI integration before they 
 | | vership | cargo-release | semantic-release | git-cliff |
 |---|---|---|---|---|
 | Zero config | Yes | No | No | No |
-| Multi-ecosystem | Rust, Node, Python, Go, Gradle, Ansible | Rust only | Node only | Any (changelog only) |
+| Multi-ecosystem | Rust, Node, Python, Go, Gradle, Ansible, Blood | Rust only | Node only | Any (changelog only) |
 | Changelog generation | Built-in | External tool | Plugin | Yes |
 | Multi-file version sync | Built-in | No | Plugin | No |
 | Artifact regeneration | Built-in | No | Plugin | No |
@@ -120,16 +120,18 @@ doesn't fire.
 
 `vership bump patch` runs this flow:
 
-1. **Detect** project type (Rust, Rust+Maturin, Node, Go, Python, Gradle, Ansible Collection)
+1. **Detect** project type (Rust, Rust+Maturin, Node, Go, Python, Gradle, Ansible Collection, Blood)
 2. **Check** clean working tree (including untracked files), correct branch, intended tag doesn't exist locally or on origin, lockfile in sync
 3. **Check** lint and tests pass (skippable with `--skip-checks`)
-4. **Bump** version in project files (Cargo.toml, package.json, pyproject.toml, gradle.properties, galaxy.yml) or tag directly (Go)
+4. **Bump** version in project files (Cargo.toml, package.json, pyproject.toml, gradle.properties, galaxy.yml, package.blood) or tag directly (Go)
 5. **Update** version references in extra files (`version_files`)
 6. **Generate** changelog from conventional commits since last tag
 7. **Regenerate** artifacts from commands (`artifacts`)
 8. **Commit**, **tag**, and atomically **push** the branch and tag
 
-A repo carrying several manifests is resolved by precedence: `galaxy.yml`, `Cargo.toml`, `package.json`, `go.mod`, `pyproject.toml`, Gradle. A `package.json` marked `"private": true` is skipped in that order and considered only once nothing else matches, so a vendored test harness or docs site does not outrank the manifest the repo actually releases. Set `[project] type` in vership.toml to override detection entirely.
+A repo carrying several manifests is resolved by precedence: `galaxy.yml`, `package.blood` with a version, `Cargo.toml`, `package.json`, `go.mod`, `pyproject.toml`, Gradle. A `package.json` marked `"private": true` is skipped in that order and considered only once nothing else matches, so a vendored test harness or docs site does not outrank the manifest the repo actually releases. The same goes for Blood packages without a version. Set `[project] type` in vership.toml to override detection entirely.
+
+In a [Blood](https://blood-lang.org) workspace, every member with a `version` is released under the same tag, so they must all have the same version. Members without one, such as tests and examples, are left alone. A member with a `vership.toml` of its own is released separately: register it under `[projects]` (see [Independent projects](#independent-projects-in-one-repository)). The checks run `blood check`, `blood lint` and `blood test` for the whole workspace, and `blood pkg fetch` when a package has external dependencies, so `blood` must be on `PATH`. The compiler refuses to test a project that has no tests: set `[checks] tests = false` there. Others add a Blood package by its Git tag, so `vership verify` checks only the tag. Set `[verify] targets` for a program that publishes more, such as a GitHub release.
 
 Your existing CI release workflow (GitHub Actions, etc.) triggers on the tag push as usual. vership handles the local side only.
 
@@ -317,7 +319,7 @@ Commands run from the project root via `sh -c`. Output files are staged automati
 [project]
 branch = "main"              # Branch to release from
 type = "go"                  # Skip detection: rust, rust-maturin, node, go,
-                             # python, gradle, ansible-collection
+                             # python, gradle, ansible-collection, blood
 tag_prefix = "v"             # Release tags are <tag_prefix><version>; "" tags
                              # the bare version (1.2.3)
 

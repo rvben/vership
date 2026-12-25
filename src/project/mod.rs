@@ -1,4 +1,6 @@
 pub mod ansible;
+pub mod blood;
+mod blood_manifest;
 pub mod cargo_helpers;
 pub mod detect;
 pub mod go;

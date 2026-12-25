@@ -393,3 +393,94 @@ fn detect_override_ansible_alias() {
     let p = project::detect(dir.path(), Some("ansible")).unwrap();
     assert_eq!(p.name(), "Ansible Collection");
 }
+
+#[test]
+fn detect_blood_package() {
+    let dir = TempDir::new().unwrap();
+    fs::write(
+        dir.path().join("package.blood"),
+        "Package { name: \"qr\", version: \"0.1.0\" }\n",
+    )
+    .unwrap();
+    let p = project::detect(dir.path(), None).unwrap();
+    assert_eq!(p.name(), "Blood");
+}
+
+/// Write a Blood workspace with one member at the root of `dir`.
+fn write_blood_workspace(dir: &TempDir, member: &str) {
+    fs::write(
+        dir.path().join("workspace.blood"),
+        "Workspace { members: [\"lib\"] }\n",
+    )
+    .unwrap();
+    fs::create_dir_all(dir.path().join("lib")).unwrap();
+    fs::write(dir.path().join("lib/package.blood"), member).unwrap();
+}
+
+fn write_cargo_toml(dir: &TempDir) {
+    fs::write(
+        dir.path().join("Cargo.toml"),
+        "[package]\nname = \"test\"\nversion = \"0.1.0\"\n",
+    )
+    .unwrap();
+}
+
+#[test]
+fn detect_blood_workspace_without_a_root_package() {
+    let dir = TempDir::new().unwrap();
+    write_blood_workspace(&dir, "Package { name: \"lib\", version: \"0.1.0\" }\n");
+    let p = project::detect(dir.path(), None).unwrap();
+    assert_eq!(p.name(), "Blood");
+}
+
+#[test]
+fn detect_versioned_blood_over_rust() {
+    // The Cargo.toml of a versioned Blood library builds something beside it, such
+    // as a peer to test against.
+    let dir = TempDir::new().unwrap();
+    write_blood_workspace(&dir, "Package { name: \"lib\", version: \"0.1.0\" }\n");
+    write_cargo_toml(&dir);
+    let p = project::detect(dir.path(), None).unwrap();
+    assert_eq!(p.name(), "Blood");
+}
+
+#[test]
+fn detect_unversioned_blood_loses_to_rust() {
+    // Without a version there is nothing in the Blood manifests to release, so they
+    // do not take a Rust repository over.
+    let dir = TempDir::new().unwrap();
+    write_blood_workspace(&dir, "Package { name: \"lib\" }\n");
+    write_cargo_toml(&dir);
+    let p = project::detect(dir.path(), None).unwrap();
+    assert_eq!(p.name(), "Rust");
+}
+
+#[test]
+fn detect_unversioned_blood_alone_is_still_blood() {
+    // read_version then says which field is missing.
+    let dir = TempDir::new().unwrap();
+    write_blood_workspace(&dir, "Package { name: \"lib\" }\n");
+    let p = project::detect(dir.path(), None).unwrap();
+    assert_eq!(p.name(), "Blood");
+    let error = p.read_version(dir.path()).unwrap_err().to_string();
+    assert!(error.contains("no version"), "{error}");
+}
+
+#[test]
+fn detect_malformed_blood_still_claims_the_repo() {
+    // Report the manifest that cannot be read rather than release the version of
+    // another one.
+    let dir = TempDir::new().unwrap();
+    write_blood_workspace(&dir, "Package { name: \"lib");
+    write_cargo_toml(&dir);
+    let p = project::detect(dir.path(), None).unwrap();
+    assert_eq!(p.name(), "Blood");
+    assert!(p.read_version(dir.path()).is_err());
+}
+
+#[test]
+fn detect_override_blood() {
+    let dir = TempDir::new().unwrap();
+    let p = project::detect(dir.path(), Some("blood")).unwrap();
+    assert_eq!(p.name(), "Blood");
+}
