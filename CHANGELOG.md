@@ -6,6 +6,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+## [0.5.38](https://github.com/rvben/vership/compare/v0.5.37...v0.5.38) - 2026-12-25
+
+### Added
+
+- **project**: add a Blood project type ([d1e4b02](https://github.com/rvben/vership/commit/d1e4b02c01348818a8a2b0848aa8c546bbf04fb8))
+
+### Fixed
+
+- **release**: stop before writing when a check leaves changes behind ([06df225](https://github.com/rvben/vership/commit/06df2252470776f6098e5f0cfaacc9d513dae828))
+
 ## [0.5.37](https://github.com/rvben/vership/compare/v0.5.36...v0.5.37) - 2026-12-22
 
 ### Added

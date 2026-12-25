@@ -2084,7 +2084,7 @@ dependencies = [
 
 [[package]]
 name = "vership"
-version = "0.5.37"
+version = "0.5.38"
 dependencies = [
  "assert_cmd",
  "base64",
