@@ -1471,6 +1471,59 @@ fn ansible_bump_patch_dry_run_makes_no_changes() {
     assert!(!tag_exists(root, "v0.0.3"));
 }
 
+/// A check that leaves files behind, such as a build folder the repository does
+/// not ignore, stops the release while no release file is written yet.
+#[test]
+fn a_check_that_leaves_changes_stops_the_release_before_it_writes() {
+    let galaxy = "namespace: hda\nname: platform\nversion: \"0.0.2\"\n";
+    for (check, changed, status) in [
+        (
+            "mkdir -p out && touch out/log",
+            "out/log",
+            "?? .gitignore\n?? out/\n",
+        ),
+        (
+            "echo more >> roles.txt",
+            "roles.txt",
+            " M roles.txt\n?? .gitignore\n",
+        ),
+    ] {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+        setup_ansible_collection(root, galaxy);
+        fs::write(
+            root.join("vership.toml"),
+            format!("[checks]\nlint_command = \"{check}\"\nallow_untracked = true\n"),
+        )
+        .unwrap();
+        git(root, &["add", "vership.toml"]);
+        git(root, &["commit", "-m", "chore: configure the release"]);
+        // A file that was there before the checks is not theirs.
+        fs::write(root.join(".gitignore"), "").unwrap();
+
+        let output = AssertCommand::cargo_bin("vership")
+            .unwrap()
+            .current_dir(root)
+            .args(["bump", "patch", "--no-push"])
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success(), "{check}: {stderr}");
+        assert!(
+            stderr.contains("the release checks changed") && stderr.contains(changed),
+            "{check}: {stderr}"
+        );
+        assert_eq!(fs::read_to_string(root.join("galaxy.yml")).unwrap(), galaxy);
+        let found = Command::new("git")
+            .args(["status", "--porcelain"])
+            .current_dir(root)
+            .output()
+            .unwrap();
+        assert_eq!(String::from_utf8_lossy(&found.stdout), status, "{check}");
+        assert!(!tag_exists(root, "v0.0.3"));
+    }
+}
+
 /// A real `bump patch` rewrites only the version line (quotes preserved),
 /// generates CHANGELOG.md, commits, and tags v0.0.3 (no push).
 #[test]

@@ -762,6 +762,16 @@ fn execute(
         return finish_release(ctx, &tag, opts.no_push, prepare);
     }
 
+    // A check can leave files behind, such as a build folder the repository does
+    // not ignore. Stop here, before the version and the changelog are written.
+    let expected = expected_release_paths(ctx, project.as_ref())?;
+    if let Some(path) = unexpected_change(ctx, &expected, &initial_untracked)? {
+        return Err(Error::CheckFailed(format!(
+            "the release checks changed {}, which is not a release file: ignore it in .gitignore or keep the checks from changing it, then retry",
+            path.display()
+        )));
+    }
+
     // Pre-bump hook
     if !opts.dry_run {
         hooks::run_hook(root, "pre-bump", config.hooks.pre_bump.as_deref())?;
@@ -1157,11 +1167,13 @@ fn expected_release_paths(
         .collect()
 }
 
-fn validate_release_changes(
+/// A path that differs from HEAD or is new since `initial_untracked` was taken,
+/// and that is not one of the `expected` release files.
+fn unexpected_change(
     ctx: &ReleaseContext,
     expected: &[std::path::PathBuf],
     initial_untracked: &[String],
-) -> Result<()> {
+) -> Result<Option<std::path::PathBuf>> {
     let mut changed = git::changed_paths(&ctx.repo)?;
     changed.extend(
         git::untracked_files(&ctx.repo)?
@@ -1169,7 +1181,15 @@ fn validate_release_changes(
             .filter(|p| !initial_untracked.contains(p))
             .map(std::path::PathBuf::from),
     );
-    if let Some(path) = changed.iter().find(|p| !expected.contains(p)) {
+    Ok(changed.into_iter().find(|p| !expected.contains(p)))
+}
+
+fn validate_release_changes(
+    ctx: &ReleaseContext,
+    expected: &[std::path::PathBuf],
+    initial_untracked: &[String],
+) -> Result<()> {
+    if let Some(path) = unexpected_change(ctx, expected, initial_untracked)? {
         return Err(Error::CheckFailed(format!(
             "unexpected release change in {}; only the selected project's declared release files may be committed; your changes were preserved",
             path.display()
