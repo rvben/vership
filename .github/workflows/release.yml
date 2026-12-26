@@ -101,11 +101,13 @@ jobs:
           sudo apt-get install -y gcc-aarch64-linux-gnu
       - name: Install uv
         uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.14.0"
       - name: Install maturin and zig
         shell: bash
         run: |
           uv venv "${RUNNER_TEMP}/build-venv"
-          uv pip install --python "${RUNNER_TEMP}/build-venv/bin/python" maturin ziglang
+          uv pip install --python "${RUNNER_TEMP}/build-venv/bin/python" maturin==1.14.1 ziglang==0.17.1
           echo "${RUNNER_TEMP}/build-venv/bin" >> "$GITHUB_PATH"
       - name: Build wheel
         shell: bash
@@ -154,11 +156,13 @@ jobs:
         with:
           persist-credentials: false
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.14.0"
       - name: Install maturin
         shell: bash
         run: |
           uv venv "${RUNNER_TEMP}/build-venv"
-          uv pip install --python "${RUNNER_TEMP}/build-venv/bin/python" maturin
+          uv pip install --python "${RUNNER_TEMP}/build-venv/bin/python" maturin==1.14.1
           echo "${RUNNER_TEMP}/build-venv/bin" >> "$GITHUB_PATH"
       - name: Build sdist
         run: maturin sdist
@@ -203,6 +207,8 @@ jobs:
 
       - name: Install uv
         uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.14.0"
 
       - name: Publish to PyPI
         if: ${{ !inputs.dry_run && !inputs.skip_pypi }}
