@@ -1,4 +1,4 @@
-.PHONY: build release test lint lint-actions fmt check clean install release-patch release-minor release-major
+.PHONY: build release test lint lint-actions fmt check coverage ci-tools clean install release-patch release-minor release-major
 
 build:
 	cargo build
@@ -20,6 +20,14 @@ fmt:
 	cargo fmt
 
 check: lint test
+
+# Write a Cobertura coverage report (cobertura.xml) for Codecov.
+coverage:
+	cargo tarpaulin --out xml
+
+# Install the workflow linter at the version pinned in .mise.toml.
+ci-tools:
+	mise install github:jdx/jactionlint
 
 clean:
 	cargo clean
