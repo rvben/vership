@@ -1,13 +1,17 @@
 # The minimum supported Rust version, as a rustup toolchain name.
 MSRV = $(shell sed -n 's/^rust-version = "\([0-9]*\.[0-9]*\)"$$/\1.0/p' Cargo.toml)
 
-.PHONY: build release test lint lint-actions fmt check msrv coverage ci-tools clean install release-patch release-minor release-major
+.PHONY: build release quick test lint lint-actions fmt check msrv coverage ci-tools clean install release-patch release-minor release-major
 
 build:
 	cargo build
 
 release:
 	cargo build --release
+
+# Type-check the CLI and library without linking or running tests.
+quick:
+	cargo check --locked --bin vership
 
 test:
 	cargo test

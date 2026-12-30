@@ -32,13 +32,7 @@ fn main() {
                 .to_string();
             // Write clap's full output to stderr, suppressing its own exit.
             let _ = clap_err.print();
-            let envelope = serde_json::json!({
-                "error": {
-                    "kind": "error",
-                    "message": message,
-                }
-            });
-            eprintln!("{}", serde_json::to_string(&envelope).unwrap_or_default());
+            Error::Other(message).emit_structured();
             process::exit(clap_err.exit_code());
         }
     };

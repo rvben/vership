@@ -44,6 +44,17 @@ pub enum Error {
     Other(String),
 }
 
+#[derive(serde::Serialize)]
+struct ErrorEnvelope {
+    error: ErrorDetail,
+}
+
+#[derive(serde::Serialize)]
+struct ErrorDetail {
+    kind: &'static str,
+    message: String,
+}
+
 impl Error {
     pub fn exit_code(&self) -> i32 {
         match self {
@@ -76,13 +87,14 @@ impl Error {
     ///
     /// Format: `{"error":{"kind":"...","message":"..."}}`.
     pub fn emit_structured(&self) {
-        let envelope = serde_json::json!({
-            "error": {
-                "kind": self.kind(),
-                "message": self.to_string(),
-            }
-        });
-        eprintln!("{}", serde_json::to_string(&envelope).unwrap_or_default());
+        let envelope = ErrorEnvelope {
+            error: ErrorDetail {
+                kind: self.kind(),
+                message: self.to_string(),
+            },
+        };
+        let json = serde_json::to_string(&envelope).expect("error fields are strings");
+        eprintln!("{json}");
     }
 }
 

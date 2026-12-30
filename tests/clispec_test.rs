@@ -272,6 +272,26 @@ fn json_flag_alias_still_works() {
 
 // ---- structured error envelope ----
 
+#[test]
+fn parse_error_preserves_the_cli_message_and_kind() {
+    let output = AssertCommand::cargo_bin("vership")
+        .unwrap()
+        .arg("--unknown-option")
+        .assert()
+        .code(2)
+        .get_output()
+        .clone();
+    assert!(output.stdout.is_empty());
+    let stderr = std::str::from_utf8(&output.stderr).unwrap();
+    let message = stderr.lines().next().unwrap().trim();
+    assert!(message.contains("--unknown-option"), "{stderr}");
+    let envelope: serde_json::Value = serde_json::from_str(stderr.lines().last().unwrap()).unwrap();
+    assert_eq!(
+        envelope,
+        serde_json::json!({"error": {"kind": "error", "message": message}})
+    );
+}
+
 /// On error, the last line of stderr must be a JSON error envelope.
 /// We trigger this by running `bump` without --yes and without a TTY.
 #[test]
