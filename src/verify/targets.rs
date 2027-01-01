@@ -884,6 +884,36 @@ pub fn filter_targets(
     Ok(targets)
 }
 
+/// [`filter_targets`] for detected targets: `--targets` may only name targets
+/// that were detected, so a run never passes without checking everything it was
+/// asked for. A target `--skip` also names is not a request.
+///
+/// `configured_skip` is `verify.skip`, which removes a target before detection
+/// and is named as the reason when it does.
+pub(crate) fn select_detected(
+    targets: Vec<Target>,
+    configured_skip: &[String],
+    only: Option<&str>,
+    skip: Option<&str>,
+) -> Result<Vec<Target>> {
+    let requested = only.map(parse_target_list).transpose()?.unwrap_or_default();
+    let skipped = skip.map(parse_target_list).transpose()?.unwrap_or_default();
+    for name in requested {
+        if skipped.contains(&name) || targets.iter().any(|t| t.name() == name) {
+            continue;
+        }
+        return Err(Error::Config(if configured_skip.contains(&name) {
+            format!("target '{name}' is skipped by verify.skip in vership.toml")
+        } else {
+            format!(
+                "target '{name}' was not detected for this project; \
+                 if it publishes there, declare verify.targets in vership.toml"
+            )
+        }));
+    }
+    filter_targets(targets, only, skip)
+}
+
 /// [`filter_targets`] for a declared target list: `--targets` may only narrow
 /// it, so naming a target the project does not verify is an error rather than
 /// a request quietly dropped.

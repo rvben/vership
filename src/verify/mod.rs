@@ -49,8 +49,8 @@ pub(crate) fn plan(
     let resolved = project_targets(ctx, remote.as_deref(), Some(&version), &|name: &str| {
         wanted.contains(&name)
     })?;
-    // A declared list is the project's whole contract, so a request outside it
-    // is a mistake to report; detected targets keep their lenient filter.
+    // A request the project cannot answer is a mistake to report, whether its
+    // targets are declared or detected: dropping it would read as a pass.
     let targets = match &ctx.verify_targets {
         Some(declared) => {
             let available: Vec<&str> = declared
@@ -60,7 +60,7 @@ pub(crate) fn plan(
                 .collect();
             targets::narrow_targets(resolved, &available, only, skip)?
         }
-        None => targets::filter_targets(resolved, only, skip)?,
+        None => targets::select_detected(resolved, &ctx.config.verify.skip, only, skip)?,
     };
     if targets.is_empty() {
         return Err(Error::Config(
@@ -709,10 +709,80 @@ mod tests {
         let err = error(plan(&ctx, None, None, Some("crate")));
         assert!(err.contains("unknown target 'crate'"), "{err}");
 
-        // The root keeps its lenient filter over detected targets.
+        // The root detects its targets and holds a request to them too.
         let root = context(repo.path(), None);
-        let only_npm = plan(&root, Some("1.0.0"), Some("npm"), None);
-        assert!(error(only_npm).contains("no verify targets"));
+        let err = error(plan(&root, Some("1.0.0"), Some("npm"), None));
+        assert!(err.contains("'npm' was not detected"), "{err}");
+    }
+
+    #[test]
+    fn a_requested_target_that_is_not_detected_fails_instead_of_being_dropped() {
+        // A Blood package is released by its git tag alone, so a run asked for
+        // the tag and the GitHub release must not pass on the tag.
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        super::fixture::git(root, &["init", "-q"]);
+        super::fixture::git(
+            root,
+            &[
+                "remote",
+                "add",
+                "origin",
+                "https://github.com/acme/tool.blood.git",
+            ],
+        );
+        write(
+            root,
+            "package.blood",
+            "Package { name: \"tool\", version: \"1.0.0\" }\n",
+        );
+        for only in ["tag,release", "release,tag", "release"] {
+            let err = error(plan_of(root, Some(only)));
+            assert!(
+                err.contains("'release' was not detected") && err.contains("verify.targets"),
+                "{only}: {err}"
+            );
+        }
+
+        // The controls: what is detected can be asked for, a target dropped by
+        // --skip is not a request, and declaring the target allows it.
+        for (only, skip) in [
+            (None, None),
+            (Some("tag"), None),
+            (Some("tag,release"), Some("release")),
+        ] {
+            let plan = plan(&context(root, None), Some("1.0.0"), only, skip)
+                .unwrap_or_else(|e| panic!("--targets {only:?} --skip {skip:?}: {e}"));
+            assert_eq!(plan.targets, vec![Target::Tag]);
+        }
+        write(
+            root,
+            "vership.toml",
+            "[verify]\ntargets = [\"tag\", \"release\"]\n",
+        );
+        let declared = plan_of(root, Some("tag,release")).expect("declared targets");
+        assert_eq!(declared.targets, vec![Target::Tag, Target::Release]);
+    }
+
+    #[test]
+    fn a_requested_target_that_the_config_skips_names_the_setting() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        super::fixture::git(root, &["init", "-q"]);
+        super::fixture::git(
+            root,
+            &[
+                "remote",
+                "add",
+                "origin",
+                "https://github.com/acme/tool.git",
+            ],
+        );
+        write(root, "vership.toml", "[verify]\nskip = [\"release\"]\n");
+        let err = error(plan_of(root, Some("tag,release")));
+        assert!(err.contains("'release' is skipped by verify.skip"), "{err}");
+        let plan = plan_of(root, Some("tag")).expect("a target that is not skipped");
+        assert_eq!(plan.targets, vec![Target::Tag]);
     }
 
     #[test]

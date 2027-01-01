@@ -102,7 +102,7 @@ vership changelog [patch|minor|major]  Preview the exact release section
 vership preflight [patch|minor|major]  Check the intended release target
 vership status                     Show version, project type, unreleased commits
 vership verify [<version>]         Verify a release is live on all publish targets
-  --targets <list> / --skip <list>         Filter targets
+  --targets <list> / --skip <list>         Check only, or leave out, some of the project's targets
 vership update-local [<version>]   Update this machine's installs to a version
   --managers <list> / --skip <list>        Filter package managers
   --dry-run                        Print the install commands without running them
@@ -153,7 +153,7 @@ verify 0.5.6
   FAIL pypi       not found
 ```
 
-Targets are autodetected: `tag` and `release` from the GitHub remote, `crates` from Cargo.toml (unless `publish = false`), `pypi` from pyproject.toml, `npm` from a non-private package.json, `homebrew` and `ghcr` from publish steps in `.github/workflows/`. When a workflow names a PyPI publish step (`pypa/gh-action-pypi-publish`, `twine upload` or `uv publish`), a pyproject.toml up to three levels below the root (such as `packaging/python`) adds its distribution too: always when its version comes from the build (`dynamic` or absent), and when it is pinned only if the pin equals the release version and the manifest builds a package (a `[build-system]` table or a `setup.py` beside it). A `uv init` sample app pinned at `0.1.0` builds nothing and is never claimed. A manifest is read only for the targets a run checks, so `--targets`, `--skip` and `verify.skip` keep a malformed file of another ecosystem from failing the run. The `[verify]` section in vership.toml can skip targets or set the tap, formula, and image coordinates:
+Targets are autodetected: `tag` and `release` from the GitHub remote, `crates` from Cargo.toml (unless `publish = false`), `pypi` from pyproject.toml, `npm` from a non-private package.json, `homebrew` and `ghcr` from publish steps in `.github/workflows/`. When a workflow names a PyPI publish step (`pypa/gh-action-pypi-publish`, `twine upload` or `uv publish`), a pyproject.toml up to three levels below the root (such as `packaging/python`) adds its distribution too: always when its version comes from the build (`dynamic` or absent), and when it is pinned only if the pin equals the release version and the manifest builds a package (a `[build-system]` table or a `setup.py` beside it). A `uv init` sample app pinned at `0.1.0` builds nothing and is never claimed. A manifest is read only for the targets a run checks, so `--targets`, `--skip` and `verify.skip` keep a malformed file of another ecosystem from failing the run. Naming a target in `--targets` that the project does not have is an error (exit 2), so a run passes only when everything it was asked for was checked. The `[verify]` section in vership.toml can skip targets or set the tap, formula, and image coordinates:
 
 ```toml
 [verify]

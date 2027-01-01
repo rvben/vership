@@ -120,7 +120,8 @@ pub enum RuntimeCommand {
     Verify {
         /// Version to verify (defaults to the on-disk version)
         version: Option<String>,
-        /// Comma-separated subset of targets to check
+        /// Comma-separated subset of the project's targets to check; naming a
+        /// target the project does not have is an error
         #[arg(long, value_name = "LIST")]
         targets: Option<String>,
         /// Comma-separated targets to skip

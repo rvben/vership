@@ -276,7 +276,7 @@ pub fn generate(_cmd: &clap::Command) -> Value {
                         "name": "--targets",
                         "type": "string",
                         "required": false,
-                        "description": "Comma-separated subset of targets to check: tag, release, crates, pypi, npm, homebrew, ghcr"
+                        "description": "Comma-separated subset of the project's targets to check: tag, release, crates, pypi, npm, homebrew, ghcr. A target the project does not have is a config error (exit 2), not a pass"
                     },
                     {
                         "name": "--skip",
