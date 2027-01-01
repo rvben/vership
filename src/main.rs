@@ -1,3 +1,7 @@
+// A reader may stop early. Route stdout through the fallible writer.
+#![deny(clippy::print_stdout)]
+
+use std::io::{self, Write};
 use std::process;
 
 use clap::Parser;
@@ -44,6 +48,19 @@ fn main() {
     }
 }
 
+fn write_stdout(bytes: &[u8]) -> Result<(), Error> {
+    let mut out = io::stdout().lock();
+    match out.write_all(bytes).and_then(|()| out.flush()) {
+        Err(err) if err.kind() != io::ErrorKind::BrokenPipe => Err(err.into()),
+        _ => Ok(()),
+    }
+}
+
+fn write_line(mut line: String) -> Result<(), Error> {
+    line.push('\n');
+    write_stdout(line.as_bytes())
+}
+
 fn run(cli: Cli, output: OutputConfig) -> Result<(), Error> {
     if cli.project.is_some()
         && matches!(
@@ -63,11 +80,7 @@ fn run(cli: Cli, output: OutputConfig) -> Result<(), Error> {
             use clap::CommandFactory;
             let cmd = Cli::command();
             let schema = vership::schema::generate(&cmd);
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&schema).expect("serialize")
-            );
-            Ok(())
+            write_line(serde_json::to_string_pretty(&schema).expect("serialize"))
         }
         Command::Capabilities => {
             let capabilities = serde_json::json!({
@@ -77,25 +90,22 @@ fn run(cli: Cli, output: OutputConfig) -> Result<(), Error> {
                 "output": ["text", "json"],
                 "features": ["schema", "dry-run releases", "release verification", "shell completions", "independent projects"]
             });
-            if output.is_json() {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&capabilities).expect("serialize")
-                );
+            write_line(if output.is_json() {
+                serde_json::to_string_pretty(&capabilities).expect("serialize")
             } else {
-                println!(
+                format!(
                     "vership {} - clispec 0.3; text/json output, dry-run releases, verification",
                     env!("CARGO_PKG_VERSION")
-                );
-            }
-            Ok(())
+                )
+            })
         }
         Command::Completions { shell } => {
             use clap::CommandFactory;
             use clap_complete::generate;
             let mut cmd = Cli::command();
-            generate(shell, &mut cmd, "vership", &mut std::io::stdout());
-            Ok(())
+            let mut script = Vec::new();
+            generate(shell, &mut cmd, "vership", &mut script);
+            write_stdout(&script)
         }
         Command::Config(ConfigCommand::Init) => vership::config::init(),
         command => vership::release::run_project(command, cli.project.as_deref(), &output),

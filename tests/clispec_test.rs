@@ -761,3 +761,16 @@ fn schema_includes_unpublished_outcome() {
         .expect("unpublished outcome");
     assert_eq!(unpublished["code"], 8);
 }
+
+#[test]
+fn schema_accepts_a_closed_pipe() {
+    let (reader, writer) = std::io::pipe().unwrap();
+    drop(reader);
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_vership"))
+        .arg("schema")
+        .stdout(writer)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert!(output.stderr.is_empty(), "{output:?}");
+}
