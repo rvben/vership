@@ -6,6 +6,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+## [0.5.39](https://github.com/rvben/vership/compare/v0.5.38...v0.5.39) - 2027-01-01
+
+### Fixed
+
+- **verify**: reject a requested target the project does not have ([90270fa](https://github.com/rvben/vership/commit/90270faac0c86bf963a9ca2dc390dffbbc70c628))
+- handle closed pipes for schema, capabilities and completions ([65dfed0](https://github.com/rvben/vership/commit/65dfed08ba0fa5c787a1e6ef0e24b75c1502df16))
+
 ## [0.5.38](https://github.com/rvben/vership/compare/v0.5.37...v0.5.38) - 2026-12-25
 
 ### Added
