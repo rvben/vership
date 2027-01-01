@@ -163,6 +163,13 @@ formula = "name"               # default: crate name, else repo name
 image = "owner/name"           # default: owner/repo lowercased
 ```
 
+Blood packages and Ansible collections are installed from their git tag, so the tag is the whole release: `tag` is the only target detected for them, and vership does not expect a GitHub release. A project that publishes more can declare its full list, which replaces detection. A declared `release` needs at least one asset, so a release page with only notes fails:
+
+```toml
+[verify]
+targets = ["tag", "release"]
+```
+
 Homebrew verification reads the formula's stable package version from static `version`, source URL, or Git tag declarations. Dependency versions and comments are ignored; conflicting platform versions or unsupported dynamic declarations produce an error. Formulas with ambiguous download names can declare an explicit `version`.
 
 Exit codes: 0 when every target passes; 8 (`unpublished`, retryable) when anything is missing, version-mismatched, or its check failed transiently. Publishing may still be in flight, so 8 is a state, not a failure. A target that refuses access (HTTP 401 or 403) exits 1 instead, because waiting cannot change it: a private ghcr package needs `GH_TOKEN` (or `GITHUB_TOKEN`, or an inline `docker login` credential) that can read packages, or `--skip ghcr`. To block until a release is fully live, compose with [tarry](https://github.com/rvben/tarry):
